@@ -1,6 +1,6 @@
 //! Deduplicates repeated log lines and shows counts instead.
 
-use crate::core::guard::never_worse;
+use crate::core::runner;
 use crate::core::tracking;
 use crate::core::truncate::{reduced, CAP_WARNINGS};
 use anyhow::Result;
@@ -32,13 +32,12 @@ pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
 
     let content = fs::read_to_string(file)?;
     let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
+    let shown = runner::print_with_hint(&result, &content, &content, "log", 0);
     timer.track(
         &format!("cat {}", file.display()),
         "rtk log",
         &content,
-        shown,
+        &shown,
     );
     Ok(())
 }
@@ -55,10 +54,9 @@ pub fn run_stdin(_verbose: u8) -> Result<()> {
     }
 
     let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
+    let shown = runner::print_with_hint(&result, &content, &content, "log", 0);
 
-    timer.track("log (stdin)", "rtk log (stdin)", &content, shown);
+    timer.track("log (stdin)", "rtk log (stdin)", &content, &shown);
 
     Ok(())
 }

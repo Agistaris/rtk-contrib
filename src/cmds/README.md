@@ -250,7 +250,7 @@ When filtering fails, fall back to raw output and warn on stderr. Never block th
 
 ### Tee Recovery
 
-Modules that parse structured output (JSON, NDJSON, state machines) must call `tee::tee_and_hint()` so users can recover full output on failure.
+Modules that parse structured output (JSON, NDJSON, state machines) must call `tee::tee_and_hint()`. A size-capped artifact is labeled partial; code that requires exact recovery must fall back to raw output rather than treating it as complete.
 
 ### Internal Truncation Recovery
 
@@ -261,11 +261,14 @@ When a filter caps a list at N items (e.g. `take(20)`), the remaining items must
 | Content type | Function | Condition |
 |---|---|---|
 | Flat list — one item = one line in the tee | `force_tee_tail_hint(content, slug, MAX + 1)` | PR lists, error lines, file paths — anything where each item is a single-line string |
-| Multi-line blocks | `force_tee_hint(content, slug)` | Test failures, build error blocks — items that span multiple lines so a line offset is meaningless |
+| Multi-line blocks, partial recovery acceptable | `force_tee_hint(content, slug)` | Test failures or build blocks where the caller explicitly handles a possible partial-artifact label |
+| Multi-line blocks, exact recovery required | `force_tee_complete_hint(content, slug)` | Compact output must fall back to the complete view when this returns `None` |
 
 **Cap values come from `src/core/truncate.rs`.** Pick the `CAP_*` matching your data class (`CAP_ERRORS`, `CAP_WARNINGS`, `CAP_LIST`, `CAP_INVENTORY`) and bind it to a local `const MAX_XXX: usize = CAP_Y;`. Derive `take(MAX_XXX)`, `> MAX_XXX`, and the offset `MAX_XXX + 1` from the local. These CAPs will later become the configuration surface for per-filter cap tuning (user-overridable via config) — keep all truncation values routed through them so that hook lands as a single switch rather than a codebase-wide hunt. A filter that genuinely needs to deviate uses **`truncate::reduced(CAP_Y, n)`** (e.g. `reduced(CAP_WARNINGS, 5)`) so it still tracks the global when reconfigured — never a bare literal, never `cap - n` (underflows once caps are runtime-configurable), and never `*`/`/` (those scale unboundedly). `reduced` falls back to the full cap if the reduction would empty the list. Each deviation needs a one-line comment stating why; if there's no real reason, just use the plain CAP. See `src/core/README.md` ("Truncation Caps") for the full rationale.
 
 **The tee content must match what `tail` produces.** For `force_tee_tail_hint`, build the tee from the same formatted values shown in the output — not raw/intermediate data. If the filter reformats items before displaying them, pre-build a `Vec<String>` of formatted lines and use it for both the display loop and the tee.
+
+**A partial artifact is not exhaustive recovery.** The tee API reports retained and original byte counts and never labels a capped file as full. A caller whose correctness depends on exact hidden content must emit the complete raw view or provide a separately proven exact rerun route.
 
 ### Stderr Handling
 

@@ -26,8 +26,13 @@ pub fn print_with_hint(
     tee_label: &str,
     exit_code: i32,
 ) -> String {
-    let hint = crate::core::tee::tee_and_hint(tee_raw, tee_label, exit_code);
-    emit_guarded(filtered, hint.as_deref(), guard_raw)
+    match crate::core::tee::tee_recovery_hint(tee_raw, tee_label, exit_code) {
+        Some(hint) if hint.complete => emit_guarded(filtered, Some(&hint.text), guard_raw),
+        // A partial artifact cannot justify lossy display. Preserve the exact
+        // guarded output instead of advertising incomplete recovery.
+        Some(_) => emit_guarded(guard_raw, None, guard_raw),
+        None => emit_guarded(filtered, None, guard_raw),
+    }
 }
 
 #[derive(Default)]

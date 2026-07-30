@@ -13,9 +13,25 @@ const DEFAULT_MAX_FILES: usize = 20;
 /// Default max file size (1MB)
 const DEFAULT_MAX_FILE_SIZE: usize = 1_048_576;
 
+#[derive(Debug, Clone)]
+struct TeeArtifact {
+    path: PathBuf,
+    complete: bool,
+    retained_bytes: usize,
+    original_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecoveryHint {
+    pub text: String,
+    pub complete: bool,
+}
+
 /// Sanitize a command slug for use in filenames.
-/// Replaces non-alphanumeric chars (except underscore/hyphen) with underscore,
-/// truncates at 40 chars.
+/// Replaces non-alphanumeric chars (except underscore/hyphen) with underscore.
+/// Long slugs (usually an embedded file path that duplicates the command the LLM
+/// already issued) collapse to a short readable prefix plus a collision-resistant
+/// hash, keeping recovery filenames unique but compact — fewer tokens per tee hint.
 fn sanitize_slug(slug: &str) -> String {
     let sanitized: String = slug
         .chars()
@@ -27,11 +43,68 @@ fn sanitize_slug(slug: &str) -> String {
             }
         })
         .collect();
-    if sanitized.len() > 40 {
-        sanitized[..40].to_string()
-    } else {
-        sanitized
+    const MAX_READABLE: usize = 24;
+    if sanitized.len() <= MAX_READABLE {
+        return sanitized;
     }
+    let prefix: String = sanitized.chars().take(8).collect();
+    format!("{}_{}", prefix, short_hash(&sanitized))
+}
+
+/// First 6 hex chars (24 bits) of the SHA-256 of `s` — a compact, collision-resistant
+/// tag. Distinct slugs get distinct tags (~1-in-16M collision), so shortening never
+/// makes two different commands share a tee filename (the epoch already scopes writes
+/// to the same second, exactly as before).
+fn short_hash(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .take(3)
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// Create a directory (and parents) restricted to the current user.
+///
+/// Tee files can contain raw command output including secrets, so the
+/// directory is locked to `0700` on Unix (owner-only). Setting permissions
+/// even when the directory already exists also hardens dirs created by
+/// older versions. No-op beyond `create_dir_all` on non-Unix platforms.
+fn create_dir_private(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Write `content` to a NEW file at `path` with owner-only permissions
+/// (`0600` on Unix).
+///
+/// Uses `create_new` (O_EXCL): the open fails if `path` already exists,
+/// including when it is a symlink. This defeats a symlink pre-planted at the
+/// predictable `{epoch}_{slug}.log` name. This matters when `RTK_TEE_DIR` points
+/// at a directory that was world-writable before [`create_dir_private`] tightened
+/// it, so the `0700` chmod cannot remove an entry an attacker already planted.
+/// O_EXCL means the truncating open can never follow such a link to clobber an
+/// attacker-chosen target. Combined with the `0700` directory, recovered output
+/// that may contain credentials stays readable only by the owner. (The previous
+/// `std::fs::write` created world-readable `0644` files and followed symlinks.)
+///
+/// Filenames embed the epoch second. A bounded suffix retry handles legitimate
+/// same-second collisions while every candidate remains no-clobber.
+fn write_file_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(content.as_bytes())
 }
 
 /// Get the tee directory, respecting config and env overrides.
@@ -103,52 +176,84 @@ fn should_tee(
 }
 
 /// Write raw output to a tee file in the given directory.
-/// Returns file path on success.
+/// Returns artifact metadata on success.
 fn write_tee_file(
     raw: &str,
     command_slug: &str,
     tee_dir: &std::path::Path,
     max_file_size: usize,
     max_files: usize,
-) -> Option<PathBuf> {
-    std::fs::create_dir_all(tee_dir).ok()?;
+) -> Option<TeeArtifact> {
+    if max_files == 0 {
+        return None;
+    }
+
+    create_dir_private(tee_dir).ok()?;
 
     let slug = sanitize_slug(command_slug);
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    let filename = format!("{}_{}.log", epoch, slug);
-    let filepath = tee_dir.join(filename);
+    let base = format!("{}_{}", epoch, slug);
 
-    // Truncate at max_file_size (find a safe UTF-8 char boundary)
-    let content = if raw.len() > max_file_size {
-        let boundary = raw
-            .char_indices()
-            .take_while(|(i, _)| *i < max_file_size)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        format!(
-            "{}\n\n--- truncated at {} bytes ---",
-            &raw[..boundary],
-            max_file_size
-        )
+    // Truncate at max_file_size without crossing a UTF-8 boundary.
+    let complete = raw.len() <= max_file_size;
+    let retained_bytes = if complete {
+        raw.len()
     } else {
+        let mut boundary = max_file_size.min(raw.len());
+        while boundary > 0 && !raw.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        boundary
+    };
+    let content = if complete {
         raw.to_string()
+    } else {
+        format!(
+            "{}\n\n--- truncated: retained {} of {} bytes ---",
+            &raw[..retained_bytes],
+            retained_bytes,
+            raw.len()
+        )
     };
 
-    std::fs::write(&filepath, content).ok()?;
+    // write_file_private uses O_EXCL, so two tees with the same {epoch}_{slug}
+    // (same command within the same second) would collide. Disambiguate with a
+    // suffix and retry. Each attempt is still create_new, so a pre-planted
+    // symlink at any candidate name is refused rather than followed.
+    let mut filepath = tee_dir.join(format!("{base}.log"));
+    let mut attempt = 0u32;
+    loop {
+        match write_file_private(&filepath, &content) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+                filepath = tee_dir.join(format!("{base}.{attempt}.log"));
+            }
+            Err(_) => return None,
+        }
+    }
 
     // Rotate old files
     cleanup_old_files(tee_dir, max_files);
 
-    Some(filepath)
+    // A concurrent rotation may have removed this artifact. Never return a
+    // recovery path that no longer exists.
+    if !filepath.exists() {
+        return None;
+    }
+
+    Some(TeeArtifact {
+        path: filepath,
+        complete,
+        retained_bytes,
+        original_bytes: raw.len(),
+    })
 }
 
-/// Write raw output to tee file if conditions are met.
-/// Returns file path on success, None if skipped/failed.
-pub fn tee_raw(raw: &str, command_slug: &str, exit_code: i32) -> Option<PathBuf> {
+fn tee_artifact(raw: &str, command_slug: &str, exit_code: i32) -> Option<TeeArtifact> {
     // Check RTK_TEE=0 env override (disable)
     if std::env::var("RTK_TEE").ok().as_deref() == Some("0") {
         return None;
@@ -177,18 +282,45 @@ fn display_path(path: &std::path::Path) -> String {
     path.display().to_string()
 }
 
-fn format_hint(path: &std::path::Path) -> String {
-    format!("[full output: {}]", display_path(path))
+fn format_hint(artifact: &TeeArtifact) -> RecoveryHint {
+    if artifact.complete {
+        RecoveryHint {
+            text: format!("[full output: {}]", display_path(&artifact.path)),
+            complete: true,
+        }
+    } else {
+        RecoveryHint {
+            text: format!(
+                "[partial output: {}; retained {} of {} bytes]",
+                display_path(&artifact.path),
+                artifact.retained_bytes,
+                artifact.original_bytes
+            ),
+            complete: false,
+        }
+    }
+}
+
+pub(crate) fn tee_recovery_hint(
+    raw: &str,
+    command_slug: &str,
+    exit_code: i32,
+) -> Option<RecoveryHint> {
+    let artifact = tee_artifact(raw, command_slug, exit_code)?;
+    Some(format_hint(&artifact))
 }
 
 /// Convenience: tee + format hint in one call.
 /// Returns hint string if file was written, None if skipped.
 pub fn tee_and_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<String> {
-    let path = tee_raw(raw, command_slug, exit_code)?;
-    Some(format_hint(&path))
+    tee_recovery_hint(raw, command_slug, exit_code).map(|hint| hint.text)
 }
 
-fn force_tee_path(content: &str, command_slug: &str) -> Option<PathBuf> {
+fn force_tee_artifact(
+    content: &str,
+    command_slug: &str,
+    require_complete: bool,
+) -> Option<TeeArtifact> {
     if std::env::var("RTK_TEE").ok().as_deref() == Some("0") {
         return None;
     }
@@ -202,9 +334,12 @@ fn force_tee_path(content: &str, command_slug: &str) -> Option<PathBuf> {
     if !config.tee.enabled {
         return None;
     }
+    if require_complete && content.len() > config.tee.max_file_size {
+        return None;
+    }
 
     let tee_dir = get_tee_dir(&config)?;
-    let tee_dir = std::fs::create_dir_all(&tee_dir).ok().and(Some(tee_dir))?;
+    let tee_dir = create_dir_private(&tee_dir).ok().and(Some(tee_dir))?;
 
     write_tee_file(
         content,
@@ -215,24 +350,41 @@ fn force_tee_path(content: &str, command_slug: &str) -> Option<PathBuf> {
     )
 }
 
-/// Returns `[full output: ~/path]`, or None if tee is disabled/skipped.
+/// Returns an honestly labeled full or partial output hint.
 pub fn force_tee_hint(raw: &str, command_slug: &str) -> Option<String> {
-    let path = force_tee_path(raw, command_slug)?;
-    Some(format_hint(&path))
+    let artifact = force_tee_artifact(raw, command_slug, false)?;
+    Some(format_hint(&artifact).text)
 }
 
-/// Returns `[see remaining: tail -n +{line_offset} ~/path]`, or None if tee is disabled/skipped.
+/// Returns a complete recovery hint, or None when the configured artifact
+/// cannot hold the content exactly.
+pub fn force_tee_complete_hint(raw: &str, command_slug: &str) -> Option<String> {
+    let artifact = force_tee_artifact(raw, command_slug, true)?;
+    Some(format_hint(&artifact).text)
+}
+
+/// Returns a complete tail hint or an explicitly partial recovery hint.
 pub fn force_tee_tail_hint(
     content: &str,
     command_slug: &str,
     line_offset: usize,
 ) -> Option<String> {
-    let path = force_tee_path(content, command_slug)?;
-    Some(format!(
-        "[see remaining: tail -n +{} {}]",
-        line_offset,
-        display_path(&path)
-    ))
+    let artifact = force_tee_artifact(content, command_slug, false)?;
+    if artifact.complete {
+        Some(format!(
+            "[see remaining: tail -n +{} {}]",
+            line_offset,
+            display_path(&artifact.path)
+        ))
+    } else {
+        Some(format!(
+            "[partial recovery: tail -n +{} {}; retained {} of {} bytes]",
+            line_offset,
+            display_path(&artifact.path),
+            artifact.retained_bytes,
+            artifact.original_bytes
+        ))
+    }
 }
 
 /// TeeMode controls when tee writes files.
@@ -279,9 +431,23 @@ mod tests {
         assert_eq!(sanitize_slug("cargo test"), "cargo_test");
         assert_eq!(sanitize_slug("cargo-test"), "cargo-test");
         assert_eq!(sanitize_slug("go/test/./pkg"), "go_test___pkg");
-        // Truncate at 40
-        let long = "a".repeat(50);
-        assert_eq!(sanitize_slug(&long).len(), 40);
+        // Long slugs (embedded paths) collapse to a readable prefix + hash, staying short.
+        let long = format!("grep_0_{}", "a".repeat(50));
+        let short = sanitize_slug(&long);
+        assert!(
+            short.len() < 24,
+            "long slug should shorten, got '{}'",
+            short
+        );
+        assert!(
+            short.starts_with("grep_0_a"),
+            "keeps a readable prefix, got '{}'",
+            short
+        );
+        // Deterministic, and different slugs never collide onto the same filename.
+        assert_eq!(sanitize_slug(&long), short);
+        let other = sanitize_slug(&format!("grep_1_{}", "a".repeat(50)));
+        assert_ne!(other, short, "distinct slugs must not collide");
     }
 
     #[test]
@@ -349,10 +515,128 @@ mod tests {
         );
         assert!(result.is_some());
 
-        let path = result.unwrap();
-        assert!(path.exists());
-        let written = fs::read_to_string(&path).unwrap();
+        let artifact = result.unwrap();
+        assert!(artifact.complete);
+        assert_eq!(artifact.retained_bytes, content.len());
+        assert_eq!(artifact.original_bytes, content.len());
+        assert!(artifact.path.exists());
+        let written = fs::read_to_string(&artifact.path).unwrap();
         assert!(written.contains("error: test failed"));
+    }
+
+    // Tee output can contain secrets, so the dir must be 0700 and files 0600.
+    #[cfg(unix)]
+    #[test]
+    fn test_tee_file_and_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dir = tmpdir.path().join("tee");
+
+        create_dir_private(&dir).unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "tee dir must be 0700, got {:o}", dir_mode);
+
+        let content = "secret token output\n".repeat(50);
+        let artifact = write_tee_file(&content, "curl", &dir, DEFAULT_MAX_FILE_SIZE, 20).unwrap();
+        let file_mode = fs::metadata(&artifact.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode, 0o600,
+            "tee file must be 0600, got {:o}",
+            file_mode
+        );
+    }
+
+    // O_EXCL must refuse a pre-planted symlink and never follow it to clobber
+    // the link's victim. This is the core of the symlink-hardening fix.
+    #[cfg(unix)]
+    #[test]
+    fn test_write_file_private_refuses_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmpdir = tempfile::tempdir().unwrap();
+        let victim = tmpdir.path().join("victim.txt");
+        fs::write(&victim, "DO NOT TOUCH").unwrap();
+
+        let link = tmpdir.path().join("1234_curl.log");
+        symlink(&victim, &link).unwrap();
+
+        let err = write_file_private(&link, "attacker-redirected secrets").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // Victim untouched: the write never followed the symlink.
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO NOT TOUCH");
+    }
+
+    // O_EXCL refuses an existing regular file too (no clobber).
+    #[test]
+    fn test_write_file_private_refuses_existing_file() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("1234_curl.log");
+        fs::write(&path, "original").unwrap();
+
+        let err = write_file_private(&path, "replacement").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    // Two tees with the same slug must never clobber each other. The
+    // AlreadyExists retry path picks a fresh name.
+    #[test]
+    fn test_write_tee_file_never_clobbers_same_slug() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dir = tmpdir.path();
+        let content = "error output\n".repeat(50);
+
+        let p1 = write_tee_file(&content, "cargo_test", dir, DEFAULT_MAX_FILE_SIZE, 50)
+            .unwrap()
+            .path;
+        let p2 = write_tee_file(&content, "cargo_test", dir, DEFAULT_MAX_FILE_SIZE, 50)
+            .unwrap()
+            .path;
+
+        assert_ne!(p1, p2, "second tee must not reuse the first file");
+        assert!(p1.exists() && p2.exists());
+    }
+
+    #[test]
+    fn test_write_tee_file_concurrent_same_slug_is_lossless() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let dir = std::sync::Arc::new(tmpdir.path().to_path_buf());
+        let handles: Vec<_> = (0..32)
+            .map(|i| {
+                let dir = std::sync::Arc::clone(&dir);
+                std::thread::spawn(move || {
+                    let content = format!("concurrent artifact {i}\n").repeat(40);
+                    let artifact =
+                        write_tee_file(&content, "same_slug", &dir, DEFAULT_MAX_FILE_SIZE, 64)
+                            .unwrap();
+                    (artifact.path, content)
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let unique: std::collections::HashSet<_> =
+            results.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(unique.len(), results.len());
+        for (path, expected) in results {
+            assert_eq!(fs::read_to_string(path).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn test_write_tee_file_zero_rotation_limit_skips_artifact() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let result = write_tee_file(
+            &"output\n".repeat(100),
+            "test",
+            tmpdir.path(),
+            DEFAULT_MAX_FILE_SIZE,
+            0,
+        );
+        assert!(result.is_none());
+        assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -363,9 +647,12 @@ mod tests {
         let result = write_tee_file(&big_output, "test", tmpdir.path(), 1000, 20);
         assert!(result.is_some());
 
-        let path = result.unwrap();
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("--- truncated at 1000 bytes ---"));
+        let artifact = result.unwrap();
+        assert!(!artifact.complete);
+        assert_eq!(artifact.retained_bytes, 1000);
+        assert_eq!(artifact.original_bytes, 2000);
+        let content = fs::read_to_string(&artifact.path).unwrap();
+        assert!(content.contains("--- truncated: retained 1000 of 2000 bytes ---"));
         assert!(content.len() < 2000);
     }
 
@@ -383,9 +670,11 @@ mod tests {
         let result = write_tee_file(&japanese, "test_utf8", tmpdir.path(), 998, 20);
         assert!(result.is_some());
 
-        let path = result.unwrap();
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("--- truncated at 998 bytes ---"));
+        let artifact = result.unwrap();
+        assert!(!artifact.complete);
+        assert_eq!(artifact.retained_bytes, 996);
+        let content = fs::read_to_string(&artifact.path).unwrap();
+        assert!(content.contains("--- truncated: retained 996 of 999 bytes ---"));
         // Should contain 332 full characters (996 bytes), not panic
         assert!(content.starts_with(&"\u{6F22}".repeat(332)));
     }
@@ -401,9 +690,11 @@ mod tests {
         let result = write_tee_file(&emojis, "test_emoji", tmpdir.path(), 201, 20);
         assert!(result.is_some());
 
-        let path = result.unwrap();
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("--- truncated at 201 bytes ---"));
+        let artifact = result.unwrap();
+        assert!(!artifact.complete);
+        assert_eq!(artifact.retained_bytes, 200);
+        let content = fs::read_to_string(&artifact.path).unwrap();
+        assert!(content.contains("--- truncated: retained 200 of 400 bytes ---"));
         // The emoji portion should be exactly 200 bytes (50 emojis),
         // rounded down from 201 to the nearest char boundary
         let target = "\u{1F600}".repeat(50);
@@ -441,10 +732,32 @@ mod tests {
     #[test]
     fn test_format_hint() {
         let path = PathBuf::from("/tmp/rtk/tee/123_cargo_test.log");
-        let hint = format_hint(&path);
-        assert!(hint.starts_with("[full output: "));
-        assert!(hint.ends_with(']'));
-        assert!(hint.contains("123_cargo_test.log"));
+        let artifact = TeeArtifact {
+            path,
+            complete: true,
+            retained_bytes: 100,
+            original_bytes: 100,
+        };
+        let hint = format_hint(&artifact);
+        assert!(hint.complete);
+        assert!(hint.text.starts_with("[full output: "));
+        assert!(hint.text.ends_with(']'));
+        assert!(hint.text.contains("123_cargo_test.log"));
+    }
+
+    #[test]
+    fn test_format_hint_never_labels_truncated_artifact_full() {
+        let artifact = TeeArtifact {
+            path: PathBuf::from("/tmp/rtk/tee/123_large.log"),
+            complete: false,
+            retained_bytes: 1000,
+            original_bytes: 2000,
+        };
+        let hint = format_hint(&artifact);
+        assert!(!hint.complete);
+        assert!(hint.text.starts_with("[partial output: "));
+        assert!(hint.text.contains("retained 1000 of 2000 bytes"));
+        assert!(!hint.text.contains("[full output:"));
     }
 
     #[test]

@@ -228,14 +228,20 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
         &filtered,
     );
 
-    let shown = never_worse(&raw, &output_to_print);
-    println!("{}", shown);
+    let tee_label = format!("dotnet-{}", subcommand);
+    let shown = crate::core::runner::print_with_hint(
+        &output_to_print,
+        &raw,
+        &raw,
+        &tee_label,
+        result.exit_code,
+    );
 
     timer.track(
         &format!("dotnet {} {}", subcommand, args.join(" ")),
         &format!("rtk dotnet {} {}", subcommand, args.join(" ")),
         &raw,
-        shown,
+        &shown,
     );
 
     cleanup_temp_file(&binlog_path);
