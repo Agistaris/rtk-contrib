@@ -24,6 +24,13 @@ fn write_temp(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+fn full_output_path(output: &str) -> std::path::PathBuf {
+    let marker = "[full output: ";
+    let start = output.find(marker).expect("full-output recovery hint") + marker.len();
+    let end = output[start..].find(']').expect("recovery hint terminator") + start;
+    std::path::PathBuf::from(&output[start..end])
+}
+
 // --- context compression (the gain win) ---
 
 #[test]
@@ -78,7 +85,9 @@ fn capped_single_file_shows_header() {
     let filler: String = (0..40).map(|i| format!("w{i} ")).collect();
     let content: String = (0..60).map(|i| format!("foo {i} {filler}\n")).collect();
     let (_dir, path) = write_temp(&content);
+    let tee_dir = tempfile::tempdir().expect("tee tempdir");
     let out = rtk()
+        .env("RTK_TEE_DIR", tee_dir.path())
         .args(["grep", "foo", path.to_str().unwrap()])
         .output()
         .expect("rtk grep");
@@ -88,6 +97,82 @@ fn capped_single_file_shows_header() {
         stdout.contains("matches in"),
         "header must show once capping compresses:\n{stdout}"
     );
+    assert!(
+        stdout.contains("incomplete"),
+        "capped output must be unmistakably marked incomplete:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[full output:"),
+        "capped output must point to one complete recovery artifact:\n{stdout}"
+    );
+}
+
+#[test]
+fn capped_search_recovers_beginning_middle_and_end_without_rerun() {
+    if !rg_available() {
+        return;
+    }
+    let tee_dir = tempfile::tempdir().expect("tee tempdir");
+    let mut content = String::new();
+    for i in 1..=60 {
+        let marker = match i {
+            1 => "BEGIN_CANARY",
+            30 => "MIDDLE_CANARY",
+            60 => "END_CANARY",
+            _ => "ordinary",
+        };
+        content.push_str(&format!("MATCH {i:02} {marker} {}\n", "detail ".repeat(20)));
+    }
+    let (_dir, path) = write_temp(&content);
+    let args = ["-nH", "MATCH", path.to_str().unwrap()];
+    let direct = Command::new("rg").args(args).output().expect("direct rg");
+
+    let out = rtk()
+        .env("RTK_TEE_DIR", tee_dir.path())
+        .arg("rg")
+        .args(args)
+        .output()
+        .expect("rtk rg");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let recovery = full_output_path(&stdout);
+    let complete = std::fs::read(&recovery).expect("read complete recovery artifact");
+    let complete_text = String::from_utf8_lossy(&complete);
+
+    assert!(stdout.contains("BEGIN_CANARY"));
+    assert!(!stdout.contains("MIDDLE_CANARY"));
+    assert!(!stdout.contains("END_CANARY"));
+    assert!(complete_text.contains("BEGIN_CANARY"));
+    assert!(complete_text.contains("MIDDLE_CANARY"));
+    assert!(complete_text.contains("END_CANARY"));
+    assert_eq!(
+        complete_text
+            .lines()
+            .filter(|line| line.contains("MATCH"))
+            .count(),
+        60
+    );
+    assert_eq!(complete, direct.stdout);
+}
+
+#[test]
+fn proxy_search_is_byte_exact_and_exit_faithful() {
+    if !rg_available() {
+        return;
+    }
+    let (_dir, path) = write_temp("alpha MATCH\nbeta MATCH\ngamma\n");
+    let args = ["-nH", "MATCH", path.to_str().unwrap()];
+    let direct = Command::new("rg").args(args).output().expect("direct rg");
+    let proxied = rtk()
+        .arg("proxy")
+        .arg("rg")
+        .args(args)
+        .output()
+        .expect("rtk proxy rg");
+
+    assert_eq!(proxied.status.code(), direct.status.code());
+    assert_eq!(proxied.stdout, direct.stdout);
+    assert_eq!(proxied.stderr, direct.stderr);
 }
 
 #[test]
@@ -374,5 +459,94 @@ fn binary_match_is_skipped_unless_text_requested() {
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("SECRET"),
         "-a must show the binary content"
+    );
+}
+
+// --- line truncation must survive when nothing was capped by count ---
+
+#[test]
+fn long_line_is_truncated_even_when_no_match_is_capped() {
+    let long = "x".repeat(50_000);
+    let content = format!("MATCH {long}\nMATCH short\n");
+    let (_dir, path) = write_temp(&content);
+    let tee_dir = tempfile::tempdir().expect("tee tempdir");
+    let args = ["-n", "MATCH", path.to_str().unwrap()];
+    let direct = Command::new("rg").args(args).output().expect("direct rg");
+
+    let out = rtk()
+        .env("RTK_TEE_DIR", tee_dir.path())
+        .arg("grep")
+        .args(args)
+        .output()
+        .expect("rtk grep");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        stdout.contains("MATCH short"),
+        "both matches must still be reported:\n{stdout}"
+    );
+    // Two matches fit well under --max 200, so nothing is dropped; the win here
+    // is the per-line cap, and it must not be discarded for that reason.
+    assert!(
+        stdout.len() < 5_000,
+        "a 50 000-char line must be cut to --max-len, got {} bytes",
+        stdout.len()
+    );
+    assert!(stdout.contains("Compact search view:"));
+    let recovery = full_output_path(&stdout);
+    assert_eq!(std::fs::read(recovery).unwrap(), direct.stdout);
+}
+
+#[test]
+fn many_short_matches_keep_the_faithful_baseline() {
+    let content = (0..20)
+        .map(|i| format!("MATCH line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (_dir, path) = write_temp(&format!("{content}\n"));
+
+    let out = rtk()
+        .args(["grep", "-n", "MATCH", path.to_str().unwrap()])
+        .output()
+        .expect("rtk grep");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        !stdout.contains("matches in"),
+        "nothing was capped, so no grouped header belongs here:\n{stdout}"
+    );
+    for i in 0..20 {
+        assert!(
+            stdout.contains(&format!("MATCH line {i}")),
+            "short matches must survive untouched:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn search_larger_than_recovery_cap_falls_back_exactly() {
+    if !rg_available() {
+        return;
+    }
+    let long = "x".repeat(1_100_000);
+    let content = format!("MATCH {long}\n");
+    let (_dir, path) = write_temp(&content);
+    let tee_dir = tempfile::tempdir().expect("tee tempdir");
+    let args = ["-n", "MATCH", path.to_str().unwrap()];
+    let direct = Command::new("rg").args(args).output().expect("direct rg");
+
+    let out = rtk()
+        .env("RTK_TEE_DIR", tee_dir.path())
+        .arg("grep")
+        .args(args)
+        .output()
+        .expect("rtk grep");
+
+    assert_eq!(out.status.code(), direct.status.code());
+    assert_eq!(out.stdout, direct.stdout);
+    assert_eq!(
+        std::fs::read_dir(tee_dir.path()).unwrap().count(),
+        0,
+        "an exact fallback must not leave a misleading partial artifact"
     );
 }

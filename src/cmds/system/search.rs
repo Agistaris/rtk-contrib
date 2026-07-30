@@ -110,28 +110,6 @@ fn parse_cluster(rest: &str) -> ClusterResult {
     ClusterResult::Boolean((!raw_prefix.is_empty()).then_some(raw_prefix))
 }
 
-/// Unique, descriptive tee slug for a file's overflow matches. `idx` disambiguates
-/// files within one grep; the tee filename's epoch handles separate runs.
-fn grep_slug(idx: usize, path: &str) -> String {
-    let cleaned: String = path
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let tail = &cleaned[cleaned.len().saturating_sub(32)..];
-    format!("grep_{}_{}", idx, tail)
-}
-
-/// Format a file's matches as `path<sep>line<sep>content`. Tee blocks use the
-/// real (un-compacted) `path` so recovered lines stay openable.
-fn match_block(path: &str, entries: &[(usize, bool, String)]) -> String {
-    let mut s = String::new();
-    for (line_num, is_match, content) in entries {
-        let sep = if *is_match { ':' } else { '-' };
-        s.push_str(&format!("{}{}{}{}{}\n", path, sep, line_num, sep, content));
-    }
-    s
-}
-
 /// Extracts `(patterns, paths, flags)` from the raw trailing args.
 ///
 /// - `patterns`: positional pattern + all `-e`/`--regexp` values. Empty → error.
@@ -593,11 +571,15 @@ pub fn run(
     };
 
     let mut by_file: HashMap<String, Vec<(usize, bool, String)>> = HashMap::new();
+    let mut normalized_entries = 0usize;
     for line in raw_output.lines() {
         let Some((file, line_num, is_match, content)) = parse_match_line(line) else {
             continue;
         };
         let cleaned = clean_line(content, max_line_len, context_re.as_ref(), &pattern_display);
+        if cleaned != content {
+            normalized_entries += 1;
+        }
         by_file
             .entry(file)
             .or_default()
@@ -609,6 +591,7 @@ pub fn run(
         .flat_map(|v| v.iter())
         .filter(|(_, is_match, _)| *is_match)
         .count();
+    let total_entries: usize = by_file.values().map(Vec::len).sum();
 
     // Mirror what the real command prints: the filename only when grep/rg would
     // show one (multiple files, a directory, -r or -H), the line number only with
@@ -637,16 +620,19 @@ pub fn run(
 
     let mut body = String::new();
     let mut shown = 0;
+    let mut shown_matches = 0;
     let mut skipped_files = 0;
-    let mut skipped_block = String::new();
-    for (idx, (file, entries)) in files.into_iter().enumerate() {
+    let mut compacted_paths = 0usize;
+    for (file, entries) in files {
         if shown >= max_results {
             skipped_files += 1;
-            skipped_block.push_str(&match_block(file, entries));
             continue;
         }
 
         let file_display = compact_path(file);
+        if file_display != file.as_str() {
+            compacted_paths += 1;
+        }
         let mut file_shown = 0;
         let mut prev_line: usize = 0;
         for (line_num, is_match, content) in entries.iter().take(per_file) {
@@ -669,6 +655,9 @@ pub fn run(
             body.push_str(content);
             body.push('\n');
             shown += 1;
+            if *is_match {
+                shown_matches += 1;
+            }
             file_shown += 1;
         }
 
@@ -676,40 +665,53 @@ pub fn run(
         if remaining == 0 {
             continue;
         }
-        // Tee the file's full matches (real path) so the tail hint recovers them
-        // openably, skipping the lines already shown.
-        let full_block = match_block(file, entries);
-        match crate::core::tee::force_tee_tail_hint(&full_block, &grep_slug(idx, file), file_shown + 1)
-        {
-            Some(hint) => {
-                body.push_str(&format!("  +{} more in {} {}\n", remaining, file_display, hint))
-            }
-            None => body.push_str(&format!("  +{} more in {}\n", remaining, file_display)),
-        }
+        body.push_str(&format!("  +{} more in {}\n", remaining, file_display));
     }
 
     if skipped_files > 0 {
-        let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
-            .map(|h| format!(" {}", h))
-            .unwrap_or_default();
-        body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
+        body.push_str(&format!("+{} more files\n", skipped_files));
     }
 
-    // Switch to the grouped form only when capping actually shrank the output;
-    // otherwise emit the faithful baseline, so RTK never exceeds the real command.
-    let capped = shown < total_matches || skipped_files > 0;
-    let rtk_output = if capped {
-        format!(
-            "{} matches in {} files:\n\n{}",
-            total_matches,
-            by_file.len(),
-            body
-        )
+    // Any compact representation must retain one exact artifact. This covers
+    // omitted entries, shortened/trimmed lines, compacted paths, and ordering.
+    let capped = shown < total_entries || skipped_files > 0;
+    let compact_changed = body != plain;
+    let rtk_output = if compact_changed && body.len() < plain.len() {
+        match crate::core::tee::force_tee_complete_hint(
+            &plain,
+            &format!("{}_complete", engine.label()),
+        ) {
+            Some(hint) if capped => format!(
+                "Showing {} of {} matches in {} files ({} of {} result lines; incomplete; {} compacted lines; {} compacted paths) {}:\n\n{}",
+                shown_matches,
+                total_matches,
+                by_file.len(),
+                shown,
+                total_entries,
+                normalized_entries,
+                compacted_paths,
+                hint,
+                body
+            ),
+            Some(hint) => format!(
+                "Compact search view: all {} matches across {} files ({} compacted lines; {} compacted paths) {}:\n\n{}",
+                total_matches,
+                by_file.len(),
+                normalized_entries,
+                compacted_paths,
+                hint,
+                body
+            ),
+            // The configured artifact cannot hold the exact output, tee is
+            // unavailable, or recovery is disabled. Preserve the complete view.
+            None => plain.clone(),
+        }
     } else {
-        body
+        plain.clone()
     };
 
-    let output = if capped && rtk_output.len() < plain.len() {
+    // The header and recovery hint must still produce a net reduction.
+    let output = if rtk_output.len() < plain.len() {
         rtk_output
     } else {
         plain
@@ -1445,23 +1447,30 @@ mod tests {
     }
 
     #[test]
-    fn match_block_stays_fully_qualified() {
-        let entries = vec![
-            (3usize, true, "line 3 needle".to_string()),
-            (4usize, false, "line 4 context".to_string()),
-        ];
-        let block = match_block("src/deep/file.rs", &entries);
-        assert_eq!(
-            block,
-            "src/deep/file.rs:3:line 3 needle\nsrc/deep/file.rs-4-line 4 context\n"
-        );
-    }
+    fn format_match_line_respects_filename_and_line_flags() {
+        let matched = concat!("src/deep/file.rs\0", "3:line 3 needle");
+        let context = concat!("src/deep/file.rs\0", "4-line 4 context");
 
-    #[test]
-    fn match_block_keeps_position_when_display_drops_it() {
-        assert!(!show_line(&flags(&[])));
-        let entries = vec![(42usize, true, "hit".to_string())];
-        assert_eq!(match_block("f.txt", &entries), "f.txt:42:hit\n");
+        assert_eq!(
+            format_match_line(matched, true, true).as_deref(),
+            Some("src/deep/file.rs:3:line 3 needle\n")
+        );
+        assert_eq!(
+            format_match_line(context, true, true).as_deref(),
+            Some("src/deep/file.rs-4-line 4 context\n")
+        );
+        assert_eq!(
+            format_match_line(matched, true, false).as_deref(),
+            Some("src/deep/file.rs:line 3 needle\n")
+        );
+        assert_eq!(
+            format_match_line(matched, false, true).as_deref(),
+            Some("3:line 3 needle\n")
+        );
+        assert_eq!(
+            format_match_line(matched, false, false).as_deref(),
+            Some("line 3 needle\n")
+        );
     }
 
     // Verify line numbers are always enabled in the engine invocation (parse_flags).
