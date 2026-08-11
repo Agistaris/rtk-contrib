@@ -117,11 +117,11 @@ Consumers must call `timer.track()` on **all** code paths — success, failure, 
 
 ### Tee (`tee_and_hint`)
 
-Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to save raw output for LLM recovery on failure. Tee must be called before `std::process::exit()`.
+Consumers that parse structured output (JSON, NDJSON, state machines) should call `tee::tee_and_hint()` to save raw output for LLM recovery on failure. Tee must be called before `std::process::exit()`. Artifacts larger than `tee.max_file_size` are labeled `[partial output: ...]`, never `[full output: ...]`; captured runner paths fall back to exact guarded output when that happens.
 
-For truncation recovery on **success** (e.g., list truncated at 20 items), use `tee::force_tee_hint()` which bypasses the tee mode check and writes regardless of exit code. This ensures LLMs always have a `[full output: ...]` recovery path instead of burning tokens working around missing data.
+For truncation recovery on **success** (e.g., list truncated at 20 items), use `tee::force_tee_complete_hint_bytes()` when compact output is valid only with an exact artifact. It returns `None` when the configured tee mode excludes that exit status or when the size cap is insufficient, so the caller must fall back to exact output. `tee::force_tee_hint()` remains available to callers that can honestly expose a partial artifact.
 
-When the truncated output is a **flat list** and the hidden items start at a predictable line, prefer `tee::force_tee_tail_hint(content, slug, offset)`. It writes the same tee file but emits a directly runnable hint — `[see remaining: tail -n +{offset} ~/path]` — so the agent jumps to exactly the first hidden item without scanning the whole file. The offset is `header_lines + MAX_CAP + 1`. Use `force_tee_hint` instead when the output has multiple sections (e.g. running + stopped containers) and no single offset cleanly covers the gap.
+When the truncated output is a **flat list** and the hidden items start at a predictable line, `tee::force_tee_tail_hint(content, slug, offset)` emits a directly runnable hint when the artifact is complete. If the configured artifact is too small, its hint explicitly says `partial recovery` and reports retained/original bytes. Callers that require exact recovery must fall back to complete output instead of treating that partial tail as exhaustive. The offset is `header_lines + MAX_CAP + 1`.
 
 ### Truncation Caps (`truncate`)
 

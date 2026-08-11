@@ -31,7 +31,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -62,6 +62,27 @@ fn project_filter_params(project_path: Option<&str>) -> (Option<String>, Option<
 }
 
 use super::constants::{DEFAULT_HISTORY_DAYS, HISTORY_DB, RTK_DATA_DIR};
+
+/// Whether persistent command-history tracking is enabled.
+///
+/// `RTK_TRACK=0` is a one-shot override for automation and isolated launches.
+/// Unreadable or malformed configuration fails closed to avoid creating state
+/// when the user's privacy preference cannot be determined.
+pub(crate) fn tracking_enabled() -> bool {
+    if std::env::var("RTK_TRACK").ok().as_deref() == Some("0") {
+        return false;
+    }
+
+    crate::core::config::Config::load()
+        .map(|config| config.tracking.enabled)
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+enum DbParentPolicy {
+    DefaultOwned,
+    UserProvided,
+}
 
 /// Main tracking interface for recording and querying command history.
 ///
@@ -247,31 +268,53 @@ impl Tracker {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn new() -> Result<Self> {
-        let db_path = get_db_path()?;
-        if let Some(parent) = db_path.parent() {
-            crate::core::utils::create_private_dir(parent)?;
+        let (configured_db_path, parent_policy) = resolve_db_path()?;
+        let db_path = crate::core::utils::absolute_private_path(&configured_db_path)
+            .context("Failed to anchor tracking database path")?;
+        let parent = db_path
+            .parent()
+            .context("Tracking database path must have a parent directory")?;
+        match parent_policy {
+            DbParentPolicy::DefaultOwned => crate::core::utils::create_private_dir(parent)?,
+            DbParentPolicy::UserProvided => crate::core::utils::validate_directory_chain(parent)?,
         }
 
-        // Create the file ourselves so SQLite derives the -wal/-shm modes from
-        // an already-private DB instead of the umask.
-        crate::core::utils::open_private(
-            std::fs::OpenOptions::new().write(true).create(true),
-            &db_path,
-        )
-        .with_context(|| {
-            format!(
-                "Failed to pre-create private DB file: {}",
-                db_path.display()
-            )
-        })?;
+        // SQLite may inspect, remove, or write the database and its rollback
+        // journal, WAL, or SHM as soon as it opens. Validate every existing
+        // path before any open; only an absent database may be created here.
+        validate_existing_db_sidecars_private(&db_path)?;
+        match std::fs::symlink_metadata(&db_path) {
+            Ok(_) => crate::core::utils::validate_private_file(&db_path)
+                .with_context(|| format!("Tracking DB is not private: {}", db_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Create the file ourselves so SQLite derives sidecar modes
+                // from an already-private DB instead of the process umask.
+                crate::core::utils::open_private(
+                    std::fs::OpenOptions::new().write(true).create(true),
+                    &db_path,
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed to pre-create private DB file: {}",
+                        db_path.display()
+                    )
+                })?;
+            }
+            Err(error) => return Err(error.into()),
+        }
 
-        let conn = Connection::open(&db_path)?;
-        // WAL mode + busy_timeout for concurrent access (multiple Claude Code instances).
-        // Non-fatal: NFS/read-only filesystems may not support WAL.
-        let _ = conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;",
-        );
+        let conn = Connection::open_with_flags(&db_path, tracking_open_flags())?;
+        // Require WAL rather than silently falling back to an unqualified
+        // rollback-journal path. Busy timeout remains explicit for concurrency.
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            anyhow::bail!(
+                "Tracking database refused required WAL mode: {}",
+                journal_mode
+            );
+        }
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS commands (
                 id INTEGER PRIMARY KEY,
@@ -336,11 +379,10 @@ impl Tracker {
             [],
         )?;
 
-        restrict_db_files(&db_path);
+        validate_db_files_private(&db_path)?;
 
         Ok(Self { conn })
     }
-
     /// Create an isolated in-memory tracker for tests.
     #[cfg(test)]
     pub fn new_in_memory() -> Result<Self> {
@@ -422,6 +464,10 @@ impl Tracker {
         output_tokens: usize,
         exec_time_ms: u64,
     ) -> Result<()> {
+        if !tracking_enabled() {
+            return Ok(());
+        }
+
         let saved = input_tokens.saturating_sub(output_tokens);
         let pct = if input_tokens > 0 {
             (saved as f64 / input_tokens as f64) * 100.0
@@ -484,6 +530,10 @@ impl Tracker {
         error_message: &str,
         fallback_succeeded: bool,
     ) -> Result<()> {
+        if !tracking_enabled() {
+            return Ok(());
+        }
+
         self.conn.execute(
             "INSERT INTO parse_failures (timestamp, raw_command, error_message, fallback_succeeded)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1232,18 +1282,32 @@ fn categorize_command(rtk_cmd: &str) -> String {
     .to_string()
 }
 
-/// SQLite appends `-wal`/`-shm` to the whole filename, so these are siblings
+/// SQLite appends `-journal`/`-wal`/`-shm` to the whole filename, so these are siblings
 /// rather than extension swaps. Concatenate on `OsString`, not `PathBuf::push`,
 /// which would append a component and silently target `history.db/-wal`.
-fn restrict_db_files(db_path: &std::path::Path) {
-    crate::core::utils::restrict_file(db_path);
+fn validate_db_files_private(db_path: &std::path::Path) -> Result<()> {
+    crate::core::utils::validate_private_file(db_path)
+        .with_context(|| format!("Tracking DB is not private: {}", db_path.display()))?;
+    validate_existing_db_sidecars_private(db_path)
+}
+
+fn validate_existing_db_sidecars_private(db_path: &std::path::Path) -> Result<()> {
     for sidecar in db_sidecars(db_path) {
-        crate::core::utils::restrict_file(&sidecar);
+        match crate::core::utils::validate_private_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Tracking DB sidecar is not private: {}", sidecar.display())
+                })
+            }
+        }
     }
+    Ok(())
 }
 
 fn db_sidecars(db_path: &std::path::Path) -> Vec<PathBuf> {
-    ["-wal", "-shm"]
+    ["-journal", "-wal", "-shm"]
         .iter()
         .map(|suffix| {
             let mut name = db_path.as_os_str().to_os_string();
@@ -1253,22 +1317,36 @@ fn db_sidecars(db_path: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn get_db_path() -> Result<PathBuf> {
+fn tracking_open_flags() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+}
+
+fn resolve_db_path() -> Result<(PathBuf, DbParentPolicy)> {
     // Priority 1: Environment variable RTK_DB_PATH
-    if let Ok(custom_path) = std::env::var("RTK_DB_PATH") {
-        return Ok(PathBuf::from(custom_path));
+    if let Some(custom_path) = std::env::var_os("RTK_DB_PATH") {
+        return Ok((PathBuf::from(custom_path), DbParentPolicy::UserProvided));
     }
 
     // Priority 2: Configuration file
-    if let Ok(config) = crate::core::config::Config::load() {
-        if let Some(db_path) = config.tracking.database_path {
-            return Ok(db_path);
-        }
+    let config =
+        crate::core::config::Config::load().context("Failed to load tracking configuration")?;
+    if let Some(db_path) = config.tracking.database_path {
+        return Ok((db_path, DbParentPolicy::UserProvided));
     }
 
     // Priority 3: Default platform-specific location
     let data_dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    Ok(data_dir.join(RTK_DATA_DIR).join(HISTORY_DB))
+    Ok((
+        data_dir.join(RTK_DATA_DIR).join(HISTORY_DB),
+        DbParentPolicy::DefaultOwned,
+    ))
+}
+
+pub(crate) fn get_db_path() -> Result<PathBuf> {
+    resolve_db_path().map(|(path, _)| path)
 }
 
 /// Individual parse failure record.
@@ -1293,6 +1371,10 @@ pub struct ParseFailureSummary {
 /// Record a parse failure without ever crashing.
 /// Silently ignores all errors — used in the fallback path.
 pub fn record_parse_failure_silent(raw_command: &str, error_message: &str, succeeded: bool) {
+    if !tracking_enabled() {
+        return;
+    }
+
     if let Ok(tracker) = Tracker::new() {
         let _ = tracker.record_parse_failure(raw_command, error_message, succeeded);
     }
@@ -1390,6 +1472,10 @@ impl TimedExecution {
     /// timer.track("ls -la", "rtk ls", input, output);
     /// ```
     pub fn track(&self, original_cmd: &str, rtk_cmd: &str, input: &str, output: &str) {
+        if !tracking_enabled() {
+            return;
+        }
+
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let input_tokens = estimate_tokens(input);
         let output_tokens = estimate_tokens(output);
@@ -1426,6 +1512,10 @@ impl TimedExecution {
     /// timer.track_passthrough("git tag", "rtk git tag");
     /// ```
     pub fn track_passthrough(&self, original_cmd: &str, rtk_cmd: &str) {
+        if !tracking_enabled() {
+            return;
+        }
+
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         // input_tokens=0, output_tokens=0 won't dilute savings statistics
         if let Ok(tracker) = Tracker::new() {
@@ -1729,6 +1819,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
+                PathBuf::from("/data/rtk/history.db-journal"),
                 PathBuf::from("/data/rtk/history.db-wal"),
                 PathBuf::from("/data/rtk/history.db-shm"),
             ],
@@ -1737,24 +1828,88 @@ mod tests {
     }
 
     #[test]
+    fn test_tracking_open_flags_disable_uri_reinterpretation() {
+        let flags = tracking_open_flags();
+        assert!(flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE));
+        assert!(flags.contains(OpenFlags::SQLITE_OPEN_CREATE));
+        assert!(flags.contains(OpenFlags::SQLITE_OPEN_NOFOLLOW));
+        assert!(!flags.contains(OpenFlags::SQLITE_OPEN_URI));
+    }
+
+    #[test]
     #[cfg(unix)]
-    fn test_restrict_db_files_covers_wal_sidecars() {
+    fn test_validate_db_files_private_covers_wal_sidecars_without_repair() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let db = tmp.path().join("history.db");
+        let journal = tmp.path().join("history.db-journal");
         let wal = tmp.path().join("history.db-wal");
         let shm = tmp.path().join("history.db-shm");
-        for p in [&db, &wal, &shm] {
+        for p in [&db, &journal, &wal, &shm] {
             std::fs::write(p, b"x").expect("write");
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         }
 
-        restrict_db_files(&db);
+        validate_db_files_private(&db).expect("validate DB files");
 
-        for p in [&db, &wal, &shm] {
-            let mode = std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "expected 0600 on {}", p.display());
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod journal");
+        assert!(validate_db_files_private(&db).is_err());
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600))
+            .expect("restore journal");
+
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).expect("chmod WAL");
+        assert!(validate_db_files_private(&db).is_err());
+        let mode = std::fs::metadata(&wal)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "validation must not chmod a live sidecar");
+    }
+
+    #[test]
+    fn test_validate_db_files_private_allows_missing_optional_sidecars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("history.db");
+        std::fs::write(&db, b"db").expect("write DB");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod DB");
         }
+
+        validate_db_files_private(&db).expect("missing sidecars are optional");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_validate_db_files_private_rejects_sidecar_symlink_without_touching_victim() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = tmp.path().join("history.db");
+        let wal = tmp.path().join("history.db-wal");
+        let victim = tmp.path().join("victim");
+        std::fs::write(&db, b"db").expect("write DB");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).expect("chmod DB");
+        std::fs::write(&victim, b"victim bytes").expect("write victim");
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod victim");
+        symlink(&victim, &wal).expect("create WAL symlink");
+
+        assert!(validate_db_files_private(&db).is_err());
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"victim bytes"
+        );
+        let mode = std::fs::metadata(&victim)
+            .expect("victim metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

@@ -6,18 +6,20 @@
 //! used (see `Engine`); the compression is identical because both emit the same
 //! `file:line:content` shape.
 
-use crate::core::stream::{
-    self, exec_capture, exec_capture_stdin, CaptureResult, FilterMode, StdinMode, StreamFilter,
-};
+use crate::core::stream;
 use crate::core::tracking;
-use crate::core::utils::{resolved_command, strip_ansi};
+#[cfg(not(unix))]
+use crate::core::utils::resolved_command;
 use crate::core::{args_utils, config};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::HashMap;
-use std::io::IsTerminal;
-use std::process::Command;
+use std::io::{IsTerminal, Read, Write};
+use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::sync::LazyLock;
+
+const SEARCH_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Short single-char flags that consume one following token (or inline remainder)
 /// as their value. `-e` is handled separately — its value goes to `patterns`.
@@ -108,28 +110,6 @@ fn parse_cluster(rest: &str) -> ClusterResult {
         j += 1;
     }
     ClusterResult::Boolean((!raw_prefix.is_empty()).then_some(raw_prefix))
-}
-
-/// Unique, descriptive tee slug for a file's overflow matches. `idx` disambiguates
-/// files within one grep; the tee filename's epoch handles separate runs.
-fn grep_slug(idx: usize, path: &str) -> String {
-    let cleaned: String = path
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let tail = &cleaned[cleaned.len().saturating_sub(32)..];
-    format!("grep_{}_{}", idx, tail)
-}
-
-/// Format a file's matches as `path<sep>line<sep>content`. Tee blocks use the
-/// real (un-compacted) `path` so recovered lines stay openable.
-fn match_block(path: &str, entries: &[(usize, bool, String)]) -> String {
-    let mut s = String::new();
-    for (line_num, is_match, content) in entries {
-        let sep = if *is_match { ':' } else { '-' };
-        s.push_str(&format!("{}{}{}{}{}\n", path, sep, line_num, sep, content));
-    }
-    s
 }
 
 /// Extracts `(patterns, paths, flags)` from the raw trailing args.
@@ -252,16 +232,6 @@ fn extract_pattern_path<T: AsRef<str>>(args: &[T]) -> (Vec<String>, Vec<String>,
     (patterns, paths, flags)
 }
 
-fn unparsed_signal(stdout: &str) -> usize {
-    stdout
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && trimmed != "--" && parse_match_line(line).is_none()
-        })
-        .count()
-}
-
 /// Run real grep so matches and the savings baseline match the agent's command;
 /// rg is the fallback when grep is absent, rejects a flag, or `--type` is used.
 /// The search engine the agent actually invoked. RTK runs this binary verbatim
@@ -284,106 +254,86 @@ impl Engine {
         self.bin()
     }
 
-    /// `-n -H --null` are parse aids (NUL keeps the regroup unambiguous, #1436);
-    /// `-I` skips binary noise (-a overrides).
-    fn parse_flags(self) -> &'static [&'static str] {
-        match self {
-            Engine::Grep => &["-n", "-H", "-I", "--null"],
-            Engine::Rg => &["-n", "--with-filename", "--null"],
+    fn command(self) -> Command {
+        #[cfg(unix)]
+        {
+            Command::new(self.bin())
+        }
+        #[cfg(not(unix))]
+        {
+            resolved_command(self.bin())
         }
     }
+
 }
 
-/// Runs the agent's exact engine + flags for the grouping path, appending only the
-/// parse aids (see `Engine::parse_flags`).
-fn engine_capture<T: AsRef<str>>(
+struct BoundedSearchCapture {
+    /// `None` means the capture limit was crossed and stdout was already
+    /// replayed byte-exactly while the child continued.
+    stdout: Option<Vec<u8>>,
+    exit_code: i32,
+}
+
+/// Run the exact requested engine once. Capture at most 16 MiB for optional
+/// compaction; if that bound is crossed, replay the buffered prefix and every
+/// subsequent byte directly instead of retaining unbounded memory.
+fn engine_capture_bounded<T: AsRef<str>>(
     engine: Engine,
-    extra_args: &[T],
-    patterns: &[String],
-    paths: &[String],
-) -> Result<CaptureResult> {
-    let mut cmd = engine_command(engine, extra_args, patterns, paths, false);
-    exec_capture_stdin(&mut cmd).context("search failed")
-}
+    args: &[T],
+) -> Result<BoundedSearchCapture> {
+    let mut cmd = engine.command();
+    for arg in args {
+        cmd.arg(arg.as_ref());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
 
-fn engine_command<T: AsRef<str>>(
-    engine: Engine,
-    extra_args: &[T],
-    patterns: &[String],
-    paths: &[String],
-    line_buffered: bool,
-) -> Command {
-    let mut cmd = resolved_command(engine.bin());
-    cmd.args(engine.parse_flags());
-    for a in extra_args {
-        cmd.arg(a.as_ref());
-    }
-    if line_buffered {
-        // The engine writes through a pipe, so flush each match immediately.
-        cmd.arg("--line-buffered");
-    }
-    for p in patterns {
-        cmd.args(["-e", p]);
-    }
-    cmd.arg("--");
-    cmd.args(paths);
-    cmd
-}
+    let mut child = cmd.spawn().context("search failed")?;
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .context("search stdout pipe was unavailable")?;
+    let reader = std::thread::spawn(move || -> std::io::Result<Option<Vec<u8>>> {
+        let mut captured = Vec::new();
+        let mut passthrough = false;
+        let mut chunk = [0u8; 64 * 1024];
+        let mut stdout = std::io::stdout().lock();
 
-fn format_match_line(line: &str, show_file: bool, show_line: bool) -> Option<String> {
-    let (file, line_num, is_match, content) = parse_match_line(line)?;
-    let sep = if is_match { ':' } else { '-' };
-    let mut output = String::new();
-    if show_file {
-        output.push_str(&file);
-        output.push(sep);
-    }
-    if show_line {
-        output.push_str(&line_num.to_string());
-        output.push(sep);
-    }
-    output.push_str(content);
-    output.push('\n');
-    Some(output)
-}
-
-/// Emits each piped match as it arrives. Buffered search waits for EOF, so
-/// `tail -f app.log | rtk grep ERROR` would otherwise show no matches.
-struct SearchStreamFilter {
-    show_file: bool,
-    show_line: bool,
-    max_results: usize,
-    shown: usize,
-    cap_reported: bool,
-}
-
-impl StreamFilter for SearchStreamFilter {
-    fn feed_line(&mut self, line: &str) -> Option<String> {
-        let Some(output) = format_match_line(line, self.show_file, self.show_line) else {
-            if line == "--" && self.shown >= self.max_results {
-                return None;
+        loop {
+            let count = child_stdout.read(&mut chunk)?;
+            if count == 0 {
+                break;
             }
-            return Some(format!("{line}\n"));
-        };
-
-        if self.shown >= self.max_results {
-            if self.cap_reported {
-                return None;
+            if !passthrough && captured.len().saturating_add(count) <= SEARCH_CAPTURE_LIMIT {
+                captured.extend_from_slice(&chunk[..count]);
+                continue;
             }
-            self.cap_reported = true;
-            return Some(format!(
-                "[rtk] output capped at {} results\n",
-                self.max_results
-            ));
+            if !passthrough {
+                stdout.write_all(&captured)?;
+                captured.clear();
+                passthrough = true;
+            }
+            stdout.write_all(&chunk[..count])?;
         }
 
-        self.shown += 1;
-        Some(output)
-    }
+        if passthrough {
+            stdout.flush()?;
+            Ok(None)
+        } else {
+            Ok(Some(captured))
+        }
+    });
 
-    fn flush(&mut self) -> String {
-        String::new()
-    }
+    let status = child.wait().context("search process wait failed")?;
+    let stdout = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("search stdout reader panicked"))?
+        .context("search stdout capture failed")?;
+    Ok(BoundedSearchCapture {
+        stdout,
+        exit_code: stream::status_to_exit_code(status),
+    })
 }
 
 fn show_file(paths: &[String], extra_args: &[String]) -> bool {
@@ -404,39 +354,6 @@ fn show_line(extra_args: &[String]) -> bool {
         && !extra_args.iter().any(|f| f == "--no-line-number")
 }
 
-fn run_streaming_search(
-    timer: &tracking::TimedExecution,
-    engine: Engine,
-    extra_args: &[String],
-    patterns: &[String],
-    paths: &[String],
-    max_results: usize,
-    real_cmd: &str,
-) -> Result<i32> {
-    let filter = SearchStreamFilter {
-        show_file: show_file(paths, extra_args),
-        show_line: show_line(extra_args),
-        max_results,
-        shown: 0,
-        cap_reported: false,
-    };
-    let mut cmd = engine_command(engine, extra_args, patterns, paths, true);
-    let result = stream::run_streaming(
-        &mut cmd,
-        StdinMode::Inherit,
-        FilterMode::Streaming(Box::new(filter)),
-    )
-    .context("search failed")?;
-
-    timer.track(
-        real_cmd,
-        &format!("rtk {}", engine.label()),
-        &result.raw_stdout,
-        &result.filtered,
-    );
-    Ok(result.exit_code)
-}
-
 /// Runs the agent's command verbatim for forms RTK does not group: format/shape
 /// flags and pattern-less modes (`--files`, `--type-list`).
 fn passthrough<T: AsRef<str>>(
@@ -446,27 +363,21 @@ fn passthrough<T: AsRef<str>>(
     real_cmd: &str,
     stream_stdin: bool,
 ) -> Result<i32> {
-    let mut cmd = resolved_command(engine.bin());
-    if stream_stdin && !std::io::stdout().is_terminal() {
-        // Keep passthrough output live when stdout is piped.
+    let mut cmd = engine.command();
+    let explicit_buffering = args.iter().any(|arg| {
+        matches!(
+            arg.as_ref(),
+            "--line-buffered" | "--block-buffered" | "--no-line-buffered"
+        )
+    });
+    if stream_stdin && !std::io::stdout().is_terminal() && !explicit_buffering {
         cmd.arg("--line-buffered");
     }
     for a in args {
         cmd.arg(a.as_ref());
     }
-
-    let exit_code = if stream_stdin {
-        stream::run_streaming(&mut cmd, StdinMode::Inherit, FilterMode::Passthrough)
-            .context("search failed")?
-            .exit_code
-    } else {
-        let result = exec_capture_stdin(&mut cmd).context("search failed")?;
-        print!("{}", strip_ansi(&result.stdout));
-        if !result.stderr.is_empty() {
-            eprint!("{}", result.stderr);
-        }
-        result.exit_code
-    };
+    let status = cmd.status().context("search failed")?;
+    let exit_code = stream::status_to_exit_code(status);
 
     timer.track_passthrough(real_cmd, &format!("rtk {} (passthrough)", real_cmd));
     Ok(exit_code)
@@ -492,6 +403,130 @@ fn has_context_flag(flags: &[String]) -> bool {
         })
 }
 
+fn compactable_file_path(paths: &[String]) -> Option<&str> {
+    let path = (paths.len() == 1).then(|| paths[0].as_str())?;
+    if path == "-" || !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    Some(path)
+}
+
+fn parse_numbered_content(value: &str) -> Option<(usize, bool, &str)> {
+    let separator = value.find([':', '-'])?;
+    let line_number = value[..separator].parse().ok()?;
+    let is_match = value.as_bytes()[separator] == b':';
+    Some((line_number, is_match, &value[separator + 1..]))
+}
+
+/// Parse the exact native output shape for the one-file compact lane. The
+/// filename and line-number fields are consumed only when the user's flags make
+/// the native engine print them; no parse flags are injected into child argv.
+fn parse_native_match_line<'a>(
+    line: &'a str,
+    show_file: bool,
+    show_line: bool,
+    single_file: Option<&str>,
+    fallback_line: usize,
+) -> Option<(String, usize, bool, &'a str)> {
+    if line == "--" {
+        return None;
+    }
+
+    let (rest, file_is_match) = if show_file {
+        if let Some(file) = single_file {
+            let rest = line.strip_prefix(file)?;
+            let separator = *rest.as_bytes().first()?;
+            if !matches!(separator, b':' | b'-') {
+                return None;
+            }
+            (&rest[1..], Some((file.to_string(), separator == b':')))
+        } else {
+            return parse_native_path_match_line(line, show_line, fallback_line);
+        }
+    } else {
+        (line, Some((single_file?.to_string(), true)))
+    };
+
+    let (line_number, line_is_match, content) = if show_line {
+        parse_numbered_content(rest)?
+    } else {
+        (fallback_line, true, rest)
+    };
+    let (file, file_is_match) = file_is_match?;
+    Some((
+        file,
+        line_number,
+        file_is_match && line_is_match,
+        content,
+    ))
+}
+
+/// Parse a native multi-file/directory line without changing the child argv.
+/// A filename split is accepted only when exactly one separator prefix names a
+/// current regular file. Ambiguous or stale paths fall back to exact output.
+fn parse_native_path_match_line(
+    line: &str,
+    show_line: bool,
+    fallback_line: usize,
+) -> Option<(String, usize, bool, &str)> {
+    let mut parsed = None;
+    for (separator_index, separator) in line.char_indices() {
+        if !matches!(separator, ':' | '-') {
+            continue;
+        }
+        let file = &line[..separator_index];
+        if file.is_empty() || !std::path::Path::new(file).is_file() {
+            continue;
+        }
+        let rest = &line[separator_index + 1..];
+        let (line_number, line_is_match, content) = if show_line {
+            let Some(parsed_content) = parse_numbered_content(rest) else {
+                continue;
+            };
+            parsed_content
+        } else {
+            (fallback_line, true, rest)
+        };
+        let candidate = (
+            file.to_string(),
+            line_number,
+            separator == ':' && line_is_match,
+            content,
+        );
+        if parsed.is_some() {
+            return None;
+        }
+        parsed = Some(candidate);
+    }
+    parsed
+}
+
+fn unparsed_signal(
+    stdout: &str,
+    show_file: bool,
+    show_line: bool,
+    single_file: Option<&str>,
+) -> usize {
+    stdout
+        .lines()
+        .enumerate()
+        .filter(|(index, line)| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && trimmed != "--"
+                && parse_native_match_line(line, show_file, show_line, single_file, index + 1)
+                    .is_none()
+        })
+        .count()
+}
+
+fn emit_exact_stdout(bytes: &[u8]) -> Result<()> {
+    std::io::stdout()
+        .lock()
+        .write_all(bytes)
+        .context("Failed to write search stdout")
+}
+
 pub fn run(
     engine: Engine,
     max_line_len: usize,
@@ -501,28 +536,19 @@ pub fn run(
     verbose: u8,
 ) -> Result<i32> {
     let timer = tracking::TimedExecution::start();
-
-    // --version / --help: pass through to the engine without filtering.
-    // Note: Clap strips `--` before populating trailing_var_arg, so both
-    // `rtk grep --version` and `rtk grep -- --version` land here identically.
-    if args
-        .iter()
-        .any(|a| a == "--version" || a == "--help" || a == "-h")
-    {
-        let mut cmd = resolved_command(engine.bin());
-        cmd.args(args);
-        let result = exec_capture(&mut cmd).context("search failed")?;
-        print!("{}", result.stdout);
-        if !result.stderr.is_empty() {
-            eprint!("{}", result.stderr);
-        }
-        return Ok(result.exit_code);
-    }
-
     // Re-insert `--` when clap's trailing_var_arg consumed it
     let args = args_utils::restore_double_dash(args);
     let real_cmd = format!("{} {}", engine.label(), args.join(" "));
     let rtk_label = format!("rtk {}", engine.label());
+
+    // Help and version output, including native byte channels and terminal
+    // behavior, belong to the requested engine.
+    if args
+        .iter()
+        .any(|a| a == "--version" || a == "--help" || a == "-h")
+    {
+        return passthrough(&timer, engine, &args, &real_cmd, false);
+    }
 
     let (patterns, paths, extra_args) = extract_pattern_path(&args);
 
@@ -551,34 +577,47 @@ pub fn run(
     }
 
     if reads_piped_stdin {
-        return run_streaming_search(
-            &timer,
-            engine,
-            &extra_args,
-            &patterns,
-            &paths,
-            max_results,
-            &real_cmd,
-        );
+        return passthrough(&timer, engine, &args, &real_cmd, true);
     }
 
-    let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
-
-    let exit_code = result.exit_code;
-    let raw_output = result.stdout.clone();
-
-    // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
-    // before surfacing this run's stderr (#2333).
-    if unparsed_signal(&raw_output) > 0 {
+    let show_file = show_file(&paths, &extra_args);
+    let show_line = show_line(&extra_args);
+    let single_file = compactable_file_path(&paths);
+    if single_file.is_none()
+        && (paths.is_empty() || !show_file || paths.iter().any(|path| path == "-"))
+    {
+        return passthrough(&timer, engine, &args, &real_cmd, false);
+    }
+    // Capturing would change color and other TTY-sensitive native behavior.
+    if std::io::stdout().is_terminal() {
         return passthrough(&timer, engine, &args, &real_cmd, false);
     }
 
-    if !result.stderr.is_empty() {
-        eprint!("{}", result.stderr);
+    let result = engine_capture_bounded(engine, &args)?;
+    let exit_code = result.exit_code;
+    let Some(raw_stdout) = result.stdout else {
+        timer.track_passthrough(&real_cmd, &format!("{rtk_label} (bounded passthrough)"));
+        return Ok(exit_code);
+    };
+    let raw_output = String::from_utf8_lossy(&raw_stdout).into_owned();
+
+    if raw_stdout.is_empty() {
+        timer.track(&real_cmd, &rtk_label, &raw_output, "");
+        return Ok(exit_code);
     }
 
-    if result.stdout.trim().is_empty() {
-        timer.track(&real_cmd, &rtk_label, &raw_output, "");
+    let has_context = has_context_flag(&extra_args);
+    // With neither filename nor line-number fields, native context separators
+    // do not identify whether a line is a match. Preserve the one captured
+    // execution exactly instead of counting every context line as a match.
+    if has_context && !show_file && !show_line {
+        emit_exact_stdout(&raw_stdout)?;
+        timer.track(&real_cmd, &rtk_label, &raw_output, &raw_output);
+        return Ok(exit_code);
+    }
+    if unparsed_signal(&raw_output, show_file, show_line, single_file) > 0 {
+        emit_exact_stdout(&raw_stdout)?;
+        timer.track(&real_cmd, &rtk_label, &raw_output, &raw_output);
         return Ok(exit_code);
     }
 
@@ -593,11 +632,17 @@ pub fn run(
     };
 
     let mut by_file: HashMap<String, Vec<(usize, bool, String)>> = HashMap::new();
-    for line in raw_output.lines() {
-        let Some((file, line_num, is_match, content)) = parse_match_line(line) else {
+    let mut normalized_entries = 0usize;
+    for (index, line) in raw_output.lines().enumerate() {
+        let Some((file, line_num, is_match, content)) =
+            parse_native_match_line(line, show_file, show_line, single_file, index + 1)
+        else {
             continue;
         };
         let cleaned = clean_line(content, max_line_len, context_re.as_ref(), &pattern_display);
+        if cleaned != content {
+            normalized_entries += 1;
+        }
         by_file
             .entry(file)
             .or_default()
@@ -609,27 +654,11 @@ pub fn run(
         .flat_map(|v| v.iter())
         .filter(|(_, is_match, _)| *is_match)
         .count();
+    let total_entries: usize = by_file.values().map(Vec::len).sum();
 
-    // Mirror what the real command prints: the filename only when grep/rg would
-    // show one (multiple files, a directory, -r or -H), the line number only with
-    // -n. We force -nH--null for robust parsing, then drop what the engine itself
-    // would not have shown.
-    let show_file = by_file.len() > 1 || show_file(&paths, &extra_args);
-    let show_line = show_line(&extra_args);
-
-    // Faithful baseline: exactly what the real command prints, full content.
-    let mut plain = String::new();
-    for line in raw_output.lines() {
-        let Some(output) = format_match_line(line, show_file, show_line) else {
-            if line == "--" {
-                plain.push_str("--\n");
-            }
-            continue;
-        };
-        plain.push_str(&output);
-    }
-
-    let has_context = has_context_flag(&extra_args);
+    // The native child ran with exact argv, so its captured stdout is the
+    // authoritative baseline and the artifact must retain those original bytes.
+    let plain = raw_output.clone();
 
     let per_file = config::limits().grep_max_per_file;
     let mut files: Vec<_> = by_file.iter().collect();
@@ -637,16 +666,19 @@ pub fn run(
 
     let mut body = String::new();
     let mut shown = 0;
+    let mut shown_matches = 0;
     let mut skipped_files = 0;
-    let mut skipped_block = String::new();
-    for (idx, (file, entries)) in files.into_iter().enumerate() {
+    let mut compacted_paths = 0usize;
+    for (file, entries) in files {
         if shown >= max_results {
             skipped_files += 1;
-            skipped_block.push_str(&match_block(file, entries));
             continue;
         }
 
         let file_display = compact_path(file);
+        if file_display != file.as_str() {
+            compacted_paths += 1;
+        }
         let mut file_shown = 0;
         let mut prev_line: usize = 0;
         for (line_num, is_match, content) in entries.iter().take(per_file) {
@@ -669,6 +701,9 @@ pub fn run(
             body.push_str(content);
             body.push('\n');
             shown += 1;
+            if *is_match {
+                shown_matches += 1;
+            }
             file_shown += 1;
         }
 
@@ -676,47 +711,62 @@ pub fn run(
         if remaining == 0 {
             continue;
         }
-        // Tee the file's full matches (real path) so the tail hint recovers them
-        // openably, skipping the lines already shown.
-        let full_block = match_block(file, entries);
-        match crate::core::tee::force_tee_tail_hint(&full_block, &grep_slug(idx, file), file_shown + 1)
-        {
-            Some(hint) => {
-                body.push_str(&format!("  +{} more in {} {}\n", remaining, file_display, hint))
-            }
-            None => body.push_str(&format!("  +{} more in {}\n", remaining, file_display)),
-        }
+        body.push_str(&format!("  +{} more in {}\n", remaining, file_display));
     }
 
     if skipped_files > 0 {
-        let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
-            .map(|h| format!(" {}", h))
-            .unwrap_or_default();
-        body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
+        body.push_str(&format!("+{} more files\n", skipped_files));
     }
 
-    // Switch to the grouped form only when capping actually shrank the output;
-    // otherwise emit the faithful baseline, so RTK never exceeds the real command.
-    let capped = shown < total_matches || skipped_files > 0;
-    let rtk_output = if capped {
-        format!(
-            "{} matches in {} files:\n\n{}",
-            total_matches,
-            by_file.len(),
-            body
-        )
+    // Any compact representation must retain one exact artifact. This covers
+    // omitted entries, shortened/trimmed lines, compacted paths, and ordering.
+    let capped = shown < total_entries || skipped_files > 0;
+    let compact_changed = body != plain;
+    let rtk_output = if compact_changed
+        && tracking::estimate_tokens(&body) < tracking::estimate_tokens(&plain)
+    {
+        match crate::core::tee::force_tee_complete_hint_bytes(
+            &raw_stdout,
+            &format!("{}_complete", engine.label()),
+            exit_code,
+        ) {
+            Some(hint) if capped => format!(
+                "Showing {} of {} matches in {} files ({} of {} result lines; incomplete; {} compacted lines; {} compacted paths) {}:\n\n{}",
+                shown_matches,
+                total_matches,
+                by_file.len(),
+                shown,
+                total_entries,
+                normalized_entries,
+                compacted_paths,
+                hint,
+                body
+            ),
+            Some(hint) => format!(
+                "Compact search view: all {} matches across {} files ({} compacted lines; {} compacted paths) {}:\n\n{}",
+                total_matches,
+                by_file.len(),
+                normalized_entries,
+                compacted_paths,
+                hint,
+                body
+            ),
+            None => String::new(),
+        }
     } else {
-        body
+        String::new()
     };
 
-    let output = if capped && rtk_output.len() < plain.len() {
-        rtk_output
+    // The header and recovery hint must still produce a strict token reduction.
+    if !rtk_output.is_empty()
+        && tracking::estimate_tokens(&rtk_output) < tracking::estimate_tokens(&plain)
+    {
+        print!("{}", rtk_output);
+        timer.track(&real_cmd, &rtk_label, &raw_output, &rtk_output);
     } else {
-        plain
-    };
-
-    print!("{}", output);
-    timer.track(&real_cmd, &rtk_label, &raw_output, &output);
+        emit_exact_stdout(&raw_stdout)?;
+        timer.track(&real_cmd, &rtk_label, &raw_output, &raw_output);
+    }
 
     Ok(exit_code)
 }
@@ -734,6 +784,7 @@ pub fn run(
 /// Returns `None` for lines that do not match the expected shape.
 /// The `bool` in the tuple is `true` for match lines (`:` separator) and
 /// `false` for context lines (`-` separator, emitted by -A/-B/-C).
+#[cfg(test)]
 fn parse_match_line(line: &str) -> Option<(String, usize, bool, &str)> {
     static MATCH_LINE_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^([^\x00]+)\x00(\d+)([:-])(.*)$").unwrap());
@@ -867,48 +918,41 @@ mod tests {
     }
 
     #[test]
-    fn streaming_search_preserves_native_shape() {
-        let mut filter = SearchStreamFilter {
-            show_file: false,
-            show_line: true,
-            max_results: 10,
-            shown: 0,
-            cap_reported: false,
-        };
-
+    fn native_parser_preserves_content_without_injected_fields() {
+        let parsed = parse_native_match_line("match content", false, false, Some("input.txt"), 7)
+            .expect("native content line");
         assert_eq!(
-            filter.feed_line("engine warning"),
-            Some("engine warning\n".to_string())
-        );
-        assert_eq!(
-            filter.feed_line(concat!("(standard input)\0", "1:match")),
-            Some("1:match\n".to_string())
+            parsed,
+            ("input.txt".to_string(), 7, true, "match content")
         );
     }
 
     #[test]
-    fn streaming_search_reports_the_cap_once() {
-        let mut filter = SearchStreamFilter {
-            show_file: false,
-            show_line: true,
-            max_results: 1,
-            shown: 0,
-            cap_reported: false,
-        };
-
+    fn native_parser_preserves_file_line_and_context_shape() {
+        let matched = parse_native_match_line(
+            "input.txt:3:match content",
+            true,
+            true,
+            Some("input.txt"),
+            1,
+        )
+        .expect("native match line");
+        let context = parse_native_match_line(
+            "input.txt-4-context content",
+            true,
+            true,
+            Some("input.txt"),
+            1,
+        )
+        .expect("native context line");
         assert_eq!(
-            filter.feed_line(concat!("(standard input)\0", "1:first")),
-            Some("1:first\n".to_string())
+            matched,
+            ("input.txt".to_string(), 3, true, "match content")
         );
         assert_eq!(
-            filter.feed_line(concat!("(standard input)\0", "2:second")),
-            Some("[rtk] output capped at 1 results\n".to_string())
+            context,
+            ("input.txt".to_string(), 4, false, "context content")
         );
-        assert_eq!(
-            filter.feed_line(concat!("(standard input)\0", "3:third")),
-            None
-        );
-        assert_eq!(filter.feed_line("--"), None);
     }
 
     #[test]
@@ -1445,41 +1489,26 @@ mod tests {
     }
 
     #[test]
-    fn match_block_stays_fully_qualified() {
-        let entries = vec![
-            (3usize, true, "line 3 needle".to_string()),
-            (4usize, false, "line 4 context".to_string()),
-        ];
-        let block = match_block("src/deep/file.rs", &entries);
+    fn native_parser_respects_filename_and_line_flags() {
+        let file = "src/deep/file.rs";
         assert_eq!(
-            block,
-            "src/deep/file.rs:3:line 3 needle\nsrc/deep/file.rs-4-line 4 context\n"
+            parse_native_match_line(
+                "src/deep/file.rs:3:line 3 needle",
+                true,
+                true,
+                Some(file),
+                1,
+            ),
+            Some((file.to_string(), 3, true, "line 3 needle"))
         );
-    }
-
-    #[test]
-    fn match_block_keeps_position_when_display_drops_it() {
-        assert!(!show_line(&flags(&[])));
-        let entries = vec![(42usize, true, "hit".to_string())];
-        assert_eq!(match_block("f.txt", &entries), "f.txt:42:hit\n");
-    }
-
-    // Verify line numbers are always enabled in the engine invocation (parse_flags).
-    // The -n/--line-numbers clap flag in main.rs is a no-op accepted for compat.
-    #[test]
-    fn test_rg_always_has_line_numbers() {
-        // engine_capture always passes "-n" to the engine via parse_flags().
-        // This test documents that -n is built-in, so the clap flag is safe to ignore.
-        let mut cmd = resolved_command("rg");
-        cmd.args(["-n", "--no-heading", "NONEXISTENT_PATTERN_12345", "."]);
-        // If rg is available, it should accept -n without error (exit 1 = no match, not error)
-        if let Ok(output) = cmd.output() {
-            assert!(
-                output.status.code() == Some(1) || output.status.success(),
-                "rg -n should be accepted"
-            );
-        }
-        // If rg is not installed, skip gracefully (test still passes)
+        assert_eq!(
+            parse_native_match_line("3:line 3 needle", false, true, Some(file), 1),
+            Some((file.to_string(), 3, true, "line 3 needle"))
+        );
+        assert_eq!(
+            parse_native_match_line("line 3 needle", false, false, Some(file), 9),
+            Some((file.to_string(), 9, true, "line 3 needle"))
+        );
     }
 
     // --- issues #1436 / #1613: parse_match_line robustness (single-file colon misparse) ---
@@ -1584,45 +1613,43 @@ mod tests {
 
     #[test]
     fn test_unparsed_signal_parseable_lines_yield_zero() {
-        // NUL-separated match lines all parse → signal == 0
-        let stdout = "file.txt\x001:hello\nfile.txt\x002:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        let stdout = "file.txt:1:hello\nfile.txt:2:world\n";
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.txt")), 0);
     }
 
     #[test]
     fn test_unparsed_signal_context_separator_not_counted() {
         // The `--` context separator emitted by rg/grep between match groups
         // must not be counted as an unparsed line.
-        let stdout = "file.txt\x001:hello\n--\nfile.txt\x003:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        let stdout = "file.txt:1:hello\n--\nfile.txt:3:world\n";
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.txt")), 0);
     }
 
     #[test]
     fn test_unparsed_signal_empty_line_not_counted() {
-        let stdout = "file.txt\x001:hello\n\nfile.txt\x002:world\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        let stdout = "file.txt:1:hello\n\nfile.txt:2:world\n";
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.txt")), 0);
     }
 
     #[test]
     fn test_unparsed_signal_bare_colon_line_counted() {
-        // A line like "file.rs:1:content" (no NUL) is what --heading or
-        // --no-filename output looks like — it must be counted.
-        let stdout = "file.rs:1:content\n";
-        assert_eq!(unparsed_signal(stdout), 1);
+        let stdout = "different.rs:1:content\n";
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.rs")), 1);
     }
 
     #[test]
     fn test_unparsed_signal_binary_notice_counted() {
         // rg emits "Binary file foo matches" for binary files; no NUL → counted.
         let stdout = "Binary file foo matches\n";
-        assert_eq!(unparsed_signal(stdout), 1);
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.txt")), 1);
     }
 
     #[test]
     fn test_unparsed_signal_context_lines_parse_ok() {
         // Context lines (dash separator) parse via the updated regex → not counted.
-        let stdout = "file.txt\x003-context_before\nfile.txt\x004:match\nfile.txt\x005-context_after\n";
-        assert_eq!(unparsed_signal(stdout), 0);
+        let stdout =
+            "file.txt-3-context_before\nfile.txt:4:match\nfile.txt-5-context_after\n";
+        assert_eq!(unparsed_signal(stdout, true, true, Some("file.txt")), 0);
     }
 
     // --- has_context_flag ---

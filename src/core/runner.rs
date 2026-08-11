@@ -1,22 +1,50 @@
 //! Shared command execution skeleton for filter modules.
 
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::process::Command;
 
 use crate::core::stream::{self, FilterMode, StdinMode, StreamFilter};
 use crate::core::tracking;
 
-/// Compose `filtered` with an optional recovery `hint`, cap the total at `raw`
-/// (never emit more tokens than the command), print it, and return what was
-/// emitted so the caller tracks exactly that.
-pub fn emit_guarded(filtered: &str, hint: Option<&str>, raw: &str) -> String {
+fn guarded_output(filtered: &str, hint: Option<&str>, raw: &str) -> (String, bool) {
     let body = match hint {
         Some(h) => format!("{}\n{}", filtered, h),
         None => filtered.to_string(),
     };
     let shown = crate::core::guard::never_worse(raw, &body).to_string();
-    println!("{}", shown);
+    let exact_raw = shown == raw;
+    (shown, exact_raw)
+}
+
+/// Compose `filtered` with an optional recovery `hint`, cap the total at `raw`
+/// (never emit more tokens than the command), print it, and return what was
+/// emitted so the caller tracks exactly that.
+pub fn emit_guarded(filtered: &str, hint: Option<&str>, raw: &str) -> String {
+    let (shown, exact_raw) = guarded_output(filtered, hint, raw);
+    if exact_raw {
+        print!("{}", shown);
+    } else {
+        println!("{}", shown);
+    }
     shown
+}
+
+fn emit_exact(raw: &str) -> String {
+    print!("{}", raw);
+    raw.to_string()
+}
+
+fn emit_exact_channels(stdout: &str, stderr: &str) -> Result<String> {
+    std::io::stdout()
+        .lock()
+        .write_all(stdout.as_bytes())
+        .context("Failed to write exact child stdout")?;
+    std::io::stderr()
+        .lock()
+        .write_all(stderr.as_bytes())
+        .context("Failed to write exact child stderr")?;
+    Ok(format!("{stdout}{stderr}"))
 }
 
 pub fn print_with_hint(
@@ -26,8 +54,83 @@ pub fn print_with_hint(
     tee_label: &str,
     exit_code: i32,
 ) -> String {
-    let hint = crate::core::tee::tee_and_hint(tee_raw, tee_label, exit_code);
+    match crate::core::tee::tee_recovery_hint(tee_raw, tee_label, exit_code) {
+        Some(hint) if hint.complete => emit_guarded(filtered, Some(&hint.text), guard_raw),
+        // A partial artifact cannot justify lossy display. Preserve the exact
+        // guarded output instead of advertising incomplete recovery.
+        Some(_) | None => emit_exact(guard_raw),
+    }
+}
+
+/// Preserve the historical shared-runner behavior: a recovery hint is helpful
+/// when available, but absence of one does not suppress a compact result whose
+/// filter contract is independently sufficient. Lossy command-specific lanes
+/// use [`print_with_hint`] instead.
+pub fn print_with_optional_hint(
+    filtered: &str,
+    tee_raw: &str,
+    guard_raw: &str,
+    tee_label: &str,
+    exit_code: i32,
+) -> String {
+    let hint =
+        crate::core::tee::tee_recovery_hint(tee_raw, tee_label, exit_code).map(|hint| hint.text);
     emit_guarded(filtered, hint.as_deref(), guard_raw)
+}
+
+/// Require complete recovery before displaying a lossy summary, while keeping
+/// exact fallback bytes on their original stdout/stderr channels.
+pub fn print_with_channel_hint(
+    filtered: &str,
+    tee_raw: &str,
+    guard_stdout: &str,
+    guard_stderr: &str,
+    tee_label: &str,
+    exit_code: i32,
+) -> Result<String> {
+    let guard_raw = format!("{guard_stdout}{guard_stderr}");
+    match crate::core::tee::tee_recovery_hint(tee_raw, tee_label, exit_code) {
+        Some(hint) if hint.complete => {
+            let (shown, exact_raw) = guarded_output(filtered, Some(&hint.text), &guard_raw);
+            if exact_raw {
+                emit_exact_channels(guard_stdout, guard_stderr)
+            } else {
+                println!("{}", shown);
+                Ok(shown)
+            }
+        }
+        // A partial or unavailable artifact cannot justify a lossy display.
+        Some(_) | None => emit_exact_channels(guard_stdout, guard_stderr),
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_output_marks_equal_content_for_exact_emission() {
+        let raw = "original output without a trailing newline";
+        let (shown, exact_raw) = guarded_output(raw, None, raw);
+        assert_eq!(shown.as_bytes(), raw.as_bytes());
+        assert!(exact_raw);
+    }
+
+    #[test]
+    fn guarded_output_marks_never_worse_fallback_for_exact_emission() {
+        let raw = "raw";
+        let (shown, exact_raw) = guarded_output("a much longer filtered result", None, raw);
+        assert_eq!(shown, raw);
+        assert!(exact_raw);
+    }
+
+    #[test]
+    fn guarded_output_keeps_smaller_recoverable_summary() {
+        let raw = "raw output ".repeat(20);
+        let (shown, exact_raw) = guarded_output("summary", Some("[full output: artifact]"), &raw);
+        assert_eq!(shown, "summary\n[full output: artifact]");
+        assert!(!exact_raw);
+    }
 }
 
 #[derive(Default)]
@@ -136,7 +239,7 @@ where
     };
 
     let shown = if let Some(label) = opts.tee_label {
-        print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+        print_with_optional_hint(&filtered, raw, raw_for_tracking, label, exit_code)
     } else {
         let guarded = crate::core::guard::never_worse(raw_for_tracking, &filtered).to_string();
         if opts.no_trailing_newline {

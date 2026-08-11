@@ -2,7 +2,7 @@
 
 use crate::binlog;
 use crate::core::guard::never_worse;
-use crate::core::stream::exec_capture;
+use crate::core::stream::{exec_bounded_capture, BoundedCaptureResult};
 use crate::core::tracking;
 use crate::core::truncate::{CAP_ERRORS, CAP_LIST, CAP_WARNINGS};
 use crate::core::utils::{resolved_command, truncate};
@@ -13,6 +13,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde_json::Value;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,52 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DOTNET_CLI_UI_LANGUAGE: &str = "DOTNET_CLI_UI_LANGUAGE";
 const DOTNET_CLI_UI_LANGUAGE_VALUE: &str = "en-US";
 static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
+const DOTNET_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
+
+struct TextCapture {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
+
+impl TextCapture {
+    fn success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
+fn text_capture_or_exact_fallback(capture: BoundedCaptureResult) -> Result<Option<TextCapture>> {
+    let (Some(stdout), Some(stderr)) = (capture.stdout, capture.stderr) else {
+        return Ok(None);
+    };
+    let Some((stdout_text, stderr_text)) = decode_text_channels(&stdout, &stderr) else {
+        std::io::stdout()
+            .lock()
+            .write_all(&stdout)
+            .context("Failed to write dotnet stdout")?;
+        std::io::stderr()
+            .lock()
+            .write_all(&stderr)
+            .context("Failed to write dotnet stderr")?;
+        return Ok(None);
+    };
+    Ok(Some(TextCapture {
+        stdout: stdout_text,
+        stderr: stderr_text,
+        exit_code: capture.exit_code,
+    }))
+}
+
+fn decode_text_channels(stdout: &[u8], stderr: &[u8]) -> Option<(String, String)> {
+    Some((
+        std::str::from_utf8(stdout).ok()?.to_owned(),
+        std::str::from_utf8(stderr).ok()?.to_owned(),
+    ))
+}
+
+fn combine_channels(stdout: &str, stderr: &str) -> String {
+    format!("{stdout}{stderr}")
+}
 
 pub fn run_build(args: &[String], verbose: u8) -> Result<i32> {
     run_dotnet_with_binlog("build", args, verbose)
@@ -49,8 +96,19 @@ pub fn run_format(args: &[String], verbose: u8) -> Result<i32> {
     }
 
     let command_started_at = SystemTime::now();
-    let result = exec_capture(&mut cmd).context("Failed to run dotnet format")?;
-    let raw = format!("{}\n{}", result.stdout, result.stderr);
+    let capture = exec_bounded_capture(&mut cmd, DOTNET_CAPTURE_LIMIT)
+        .context("Failed to run dotnet format")?;
+    let exit_code = capture.exit_code;
+    let Some(result) = text_capture_or_exact_fallback(capture)? else {
+        timer.track_passthrough("dotnet format", "rtk dotnet format (byte passthrough)");
+        if cleanup_report_path {
+            if let Some(path) = report_path.as_deref() {
+                cleanup_temp_file(path);
+            }
+        }
+        return Ok(exit_code);
+    };
+    let raw = combine_channels(&result.stdout, &result.stderr);
 
     let check_mode = !has_write_mode_override(args);
     let filtered =
@@ -93,10 +151,18 @@ pub fn run_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
         eprintln!("Running: dotnet {} ...", subcommand);
     }
 
-    let result =
-        exec_capture(&mut cmd).with_context(|| format!("Failed to run dotnet {}", subcommand))?;
+    let capture = exec_bounded_capture(&mut cmd, DOTNET_CAPTURE_LIMIT)
+        .with_context(|| format!("Failed to run dotnet {}", subcommand))?;
+    let exit_code = capture.exit_code;
+    let Some(result) = text_capture_or_exact_fallback(capture)? else {
+        timer.track_passthrough(
+            &format!("dotnet {}", subcommand),
+            &format!("rtk dotnet {} (byte passthrough)", subcommand),
+        );
+        return Ok(exit_code);
+    };
 
-    let raw = format!("{}\n{}", result.stdout, result.stderr);
+    let raw = combine_channels(&result.stdout, &result.stderr);
 
     print!("{}", result.stdout);
     eprint!("{}", result.stderr);
@@ -134,10 +200,24 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
     }
 
     let command_started_at = SystemTime::now();
-    let result =
-        exec_capture(&mut cmd).with_context(|| format!("Failed to run dotnet {}", subcommand))?;
+    let capture = exec_bounded_capture(&mut cmd, DOTNET_CAPTURE_LIMIT)
+        .with_context(|| format!("Failed to run dotnet {}", subcommand))?;
+    let exit_code = capture.exit_code;
+    let Some(result) = text_capture_or_exact_fallback(capture)? else {
+        timer.track_passthrough(
+            &format!("dotnet {} {}", subcommand, args.join(" ")),
+            &format!("rtk dotnet {} {} (byte passthrough)", subcommand, args.join(" ")),
+        );
+        cleanup_temp_file(&binlog_path);
+        if cleanup_trx_results_dir {
+            if let Some(dir) = trx_results_dir.as_deref() {
+                cleanup_temp_dir(dir);
+            }
+        }
+        return Ok(exit_code);
+    };
 
-    let raw = format!("{}\n{}", result.stdout, result.stderr);
+    let raw = combine_channels(&result.stdout, &result.stderr);
     let command_success = result.success();
 
     let (filtered, needs_raw_fallback) = match subcommand {
@@ -228,14 +308,21 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
         &filtered,
     );
 
-    let shown = never_worse(&raw, &output_to_print);
-    println!("{}", shown);
+    let tee_label = format!("dotnet-{}", subcommand);
+    let shown = crate::core::runner::print_with_channel_hint(
+        &output_to_print,
+        &raw,
+        &result.stdout,
+        &result.stderr,
+        &tee_label,
+        result.exit_code,
+    )?;
 
     timer.track(
         &format!("dotnet {} {}", subcommand, args.join(" ")),
         &format!("rtk dotnet {} {}", subcommand, args.join(" ")),
         &raw,
-        shown,
+        &shown,
     );
 
     cleanup_temp_file(&binlog_path);
@@ -1363,6 +1450,22 @@ mod tests {
     use crate::dotnet_format_report;
     use std::fs;
     use std::time::Duration;
+
+    #[test]
+    fn test_combine_channels_adds_no_unobserved_separator() {
+        assert_eq!(combine_channels("stdout\n", "stderr\n"), "stdout\nstderr\n");
+        assert_eq!(combine_channels("stdout", "stderr"), "stdoutstderr");
+    }
+
+    #[test]
+    fn test_decode_text_channels_rejects_non_utf8_before_reencoding() {
+        assert_eq!(
+            decode_text_channels(b"stdout\n", b"stderr\n"),
+            Some(("stdout\n".to_string(), "stderr\n".to_string()))
+        );
+        assert!(decode_text_channels(b"\xffstdout", b"stderr").is_none());
+        assert!(decode_text_channels(b"stdout", b"\xfestderr").is_none());
+    }
 
     fn build_dotnet_args_for_test(
         subcommand: &str,

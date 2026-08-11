@@ -244,43 +244,460 @@ pub fn fallback_tail(output: &str, label: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// Create a directory owner-only (0700 on Unix), tightening one that already exists.
+/// Create or validate an owner-controlled directory.
+///
+/// Existing ancestors are only validated: their modes are never changed. Missing
+/// components are created owner-only and tightened through a no-follow handle.
+/// Existing requested directories may retain read/execute bits but must be
+/// owned by the current user and not group/other-writable. Symlink and
+/// non-directory components are refused; newly created leaves are 0700.
+/// On non-Unix targets, the same type checks apply but Unix mode bits do not.
 pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)?;
-    set_owner_only(path, 0o700);
+    use std::path::Component;
+
+    // Validate the caller's lexical route completely before resolving or
+    // creating anything. This prevents `missing/../leaf` from leaving the
+    // `missing` prefix behind and keeps empty/dot/root routes from selecting a
+    // broad existing directory such as the current checkout.
+    let mut lexical_leaf = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "private directory path may not contain '..'",
+                ));
+            }
+            Component::Normal(_) => lexical_leaf = true,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+        }
+    }
+    if !lexical_leaf {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "private directory path must name a leaf",
+        ));
+    }
+    let path = absolute_private_path(path)?;
+
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "private directory path may not contain '..'",
+                ));
+            }
+            Component::Normal(part) => {
+                current.push(part);
+            }
+        }
+
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => validate_private_directory_component(&current, &path, &metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&current) {
+                    Ok(()) => set_owner_only(&current, 0o700)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let metadata = fs::symlink_metadata(&current)?;
+                        validate_private_directory_component(&current, &path, &metadata)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
     Ok(())
 }
 
-/// Restrict an existing file to owner-only access (0600 on Unix).
-pub fn restrict_file(path: &std::path::Path) {
-    set_owner_only(path, 0o600);
+/// Resolve one private-state pathname against the current directory exactly
+/// once so validation and later opens share the same absolute anchor.
+pub fn absolute_private_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn validate_private_directory_component(
+    component: &std::path::Path,
+    requested_leaf: &std::path::Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    validate_directory(component, metadata)?;
+    if component == requested_leaf {
+        validate_owner(component, metadata)?;
+        validate_private_parent_mode(component, metadata)
+    } else {
+        validate_trusted_ancestor(component, metadata)
+    }
+}
+
+/// Validate an existing owner-private regular file without opening or mutating
+/// it. This is safe for live SQLite sidecars, which may be memory-mapped by a
+/// concurrent process and must not be opened or chmodded as a post-hoc repair.
+pub fn validate_private_file(path: &std::path::Path) -> std::io::Result<()> {
+    let path = absolute_private_path(path)?;
+    validate_directory_chain(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    let metadata = fs::symlink_metadata(&path)?;
+    validate_regular_file(&path, &metadata)?;
+    validate_private_file_mode(&path, &metadata)
 }
 
 /// Open a file owner-only (0600 on Unix), applied at creation so content is
-/// never briefly readable under a permissive umask. `mode` is ignored for a
-/// file that already exists, so an older one is still tightened afterwards.
+/// never briefly readable under a permissive umask. Creation is exclusive, and
+/// existing targets must already satisfy the complete private-file contract.
+/// Existing permissions are never repaired because opening with truncate/write
+/// options could otherwise mutate the file before its privacy defect is known.
+/// On non-Unix targets, creation remains exclusive but Unix mode bits do not apply.
 pub fn open_private(
     opts: &mut fs::OpenOptions,
     path: &std::path::Path,
 ) -> std::io::Result<fs::File> {
+    let path = absolute_private_path(path)?;
+    validate_directory_chain(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+    let create_new = match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            validate_private_file(&path)?;
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+
+    if create_new {
+        opts.create_new(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
-    let file = opts.open(path)?;
-    set_owner_only(path, 0o600);
+    let file = opts.open(&path)?;
+    let metadata = file.metadata()?;
+    validate_regular_file(&path, &metadata)?;
+    if create_new {
+        set_file_owner_only(&file, 0o600)?;
+    }
+    validate_private_file_mode(&path, &file.metadata()?)?;
     Ok(file)
 }
 
+/// Validate that every existing component is a real directory and cannot be
+/// replaced by another user. Root-owned and current-user-owned ancestors are
+/// trusted when they are not group/other writable; sticky shared ancestors
+/// such as `/tmp` are also permitted. The selected leaf must be current-user
+/// owned and not group/other writable. No mode is changed.
+pub fn validate_directory_chain(path: &std::path::Path) -> std::io::Result<()> {
+    use std::path::Component;
+
+    let path = absolute_private_path(path)?;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "private path may not contain '..'",
+                ));
+            }
+            Component::Normal(part) => current.push(part),
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        validate_directory(&current, &metadata)?;
+        validate_trusted_ancestor(&current, &metadata)?;
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    validate_directory(&path, &metadata)?;
+    validate_owner(&path, &metadata)?;
+    validate_private_parent_mode(&path, &metadata)
+}
+
 #[cfg(unix)]
-fn set_owner_only(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn validate_trusted_ancestor(
+    path: &std::path::Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = metadata.uid();
+    let current_user = effective_user_id();
+    if !trusted_ancestor_owner(path, owner, current_user, metadata.mode()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private directory ancestor is controlled by another user: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mode = metadata.mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private directory ancestor is writable without sticky protection: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn trusted_ancestor_owner(
+    path: &std::path::Path,
+    owner: u32,
+    current_user: u32,
+    mode: u32,
+) -> bool {
+    if owner == 0 || owner == current_user {
+        return true;
+    }
+
+    // An unprivileged user namespace reports unmapped host-root-owned paths as
+    // its configured overflow UID. Require both that exact owner and proof that
+    // host UID 0 is absent from this namespace's UID map before admitting only
+    // the two structurally protected system ancestors used by evaluation.
+    user_namespace_overflow_owner(owner)
+        && (path == std::path::Path::new("/")
+            || path == std::path::Path::new("/tmp") && mode & 0o1000 != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn user_namespace_overflow_owner(owner: u32) -> bool {
+    let Ok(overflow) = fs::read_to_string("/proc/sys/kernel/overflowuid") else {
+        return false;
+    };
+    let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    user_namespace_overflow_owner_from(owner, &overflow, &uid_map)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn user_namespace_overflow_owner(_owner: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn user_namespace_overflow_owner_from(owner: u32, overflow: &str, uid_map: &str) -> bool {
+    let Ok(overflow_uid) = overflow.trim().parse::<u32>() else {
+        return false;
+    };
+    if owner != overflow_uid {
+        return false;
+    }
+
+    let mut saw_mapping = false;
+    for line in uid_map.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 3 {
+            return false;
+        }
+        let (Ok(_inside_start), Ok(outside_start), Ok(length)) = (
+            fields[0].parse::<u64>(),
+            fields[1].parse::<u64>(),
+            fields[2].parse::<u64>(),
+        ) else {
+            return false;
+        };
+        if length == 0 {
+            return false;
+        }
+        let Some(_outside_end) = outside_start.checked_add(length) else {
+            return false;
+        };
+        saw_mapping = true;
+        if outside_start == 0 {
+            return false;
+        }
+    }
+    saw_mapping
 }
 
 #[cfg(not(unix))]
-fn set_owner_only(_path: &std::path::Path, _mode: u32) {}
+fn validate_trusted_ancestor(
+    _path: &std::path::Path,
+    _metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_parent_mode(
+    path: &std::path::Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.mode() & 0o022 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private directory is writable by group or others: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_parent_mode(
+    _path: &std::path::Path,
+    _metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn validate_directory(path: &std::path::Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "private directory component is not a directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_regular_file(path: &std::path::Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "private file target is not a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    validate_owner(path, metadata)?;
+    validate_single_link(path, metadata)
+}
+
+#[cfg(unix)]
+fn validate_single_link(path: &std::path::Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("private file has multiple hard links: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_single_link(_path: &std::path::Path, _metadata: &fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_file_mode(
+    path: &std::path::Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private file is accessible by group or others: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_file_mode(
+    _path: &std::path::Path,
+    _metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_owner(path: &std::path::Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != effective_user_id() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private path is not owned by the current user: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_user_id() -> u32 {
+    // nosemgrep: unsafe-block -- geteuid has no side effects and is thread-safe.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn validate_owner(_path: &std::path::Path, _metadata: &fs::Metadata) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_owner_only(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_owner_only(_file: &fs::File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_owner_only(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let metadata = fs::symlink_metadata(path)?;
+    validate_directory(path, &metadata)?;
+    validate_owner(path, &metadata)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let opened_metadata = file.metadata()?;
+    validate_directory(path, &opened_metadata)?;
+    validate_owner(path, &opened_metadata)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_owner_only(path: &std::path::Path, _mode: u32) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    validate_directory(path, &metadata)
+}
 
 /// Build a Command for Ruby tools, auto-detecting bundle exec.
 /// Uses `bundle exec <tool>` when a Gemfile exists (transitive deps like rake
@@ -1000,7 +1417,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_create_private_dir_is_owner_only() {
+    fn test_create_private_dir_new_leaf_is_owner_only() {
         let tmp = tempfile::tempdir().unwrap();
         let nested = tmp.path().join("rtk").join("tee");
         create_private_dir(&nested).unwrap();
@@ -1009,14 +1426,78 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_create_private_dir_tightens_existing_dir() {
+    fn test_create_private_dir_preserves_existing_safe_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("legacy");
         fs::create_dir_all(&dir).unwrap();
-        set_owner_only(&dir, 0o755);
+        set_owner_only(&dir, 0o755).unwrap();
 
         create_private_dir(&dir).unwrap();
-        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&dir), 0o755);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_create_private_dir_does_not_chmod_existing_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let supplied_parent = tmp.path().join("supplied");
+        fs::create_dir(&supplied_parent).unwrap();
+        set_owner_only(&supplied_parent, 0o755).unwrap();
+
+        let leaf = supplied_parent.join("tee");
+        create_private_dir(&leaf).unwrap();
+
+        assert_eq!(mode_of(&supplied_parent), 0o755);
+        assert_eq!(mode_of(&leaf), 0o700);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_create_private_dir_rejects_unsafe_ancestor_before_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let leaf = shared.join("tee");
+
+        assert!(create_private_dir(&leaf).is_err());
+        assert!(!leaf.exists());
+        assert_eq!(mode_of(&shared), 0o777);
+    }
+
+    #[test]
+    fn test_relative_private_path_is_anchored_once() {
+        let expected = std::env::current_dir()
+            .unwrap()
+            .join("relative")
+            .join("private");
+        assert_eq!(
+            absolute_private_path(std::path::Path::new("relative/private")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_create_private_dir_refuses_intermediate_and_final_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        set_owner_only(&victim, 0o755).unwrap();
+
+        let intermediate = tmp.path().join("redirect");
+        symlink(&victim, &intermediate).unwrap();
+        assert!(create_private_dir(&intermediate.join("tee")).is_err());
+        assert_eq!(mode_of(&victim), 0o755);
+
+        let final_link = tmp.path().join("tee-link");
+        symlink(&victim, &final_link).unwrap();
+        assert!(create_private_dir(&final_link).is_err());
+        assert_eq!(mode_of(&victim), 0o755);
     }
 
     #[test]
@@ -1029,20 +1510,222 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn test_restrict_file_is_owner_only() {
+    fn test_create_private_dir_rejects_broad_routes_before_mutation() {
         let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("history.db");
-        fs::write(&file, b"x").unwrap();
-        set_owner_only(&file, 0o644);
+        let missing = tmp.path().join("missing");
+        let traversal = missing.join("..").join("tee");
 
-        restrict_file(&file);
-        assert_eq!(mode_of(&file), 0o600);
+        assert!(create_private_dir(std::path::Path::new("")).is_err());
+        assert!(create_private_dir(std::path::Path::new(".")).is_err());
+        assert!(create_private_dir(std::path::Path::new("/")).is_err());
+        assert!(create_private_dir(&traversal).is_err());
+        assert!(!missing.exists(), "rejected traversal created a prefix");
     }
 
     #[test]
-    fn test_restrict_file_ignores_missing_path() {
+    #[cfg(unix)]
+    fn test_validate_private_file_accepts_owner_only_and_never_repairs_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = tempfile::tempdir().unwrap();
-        restrict_file(&tmp.path().join("absent.db-wal"));
+        let file = tmp.path().join("history.db");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        validate_private_file(&file).unwrap();
+        assert_eq!(mode_of(&file), 0o600);
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_private_file(&file).is_err());
+        assert_eq!(mode_of(&file), 0o644);
+    }
+
+    #[test]
+    fn test_validate_private_file_surfaces_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = validate_private_file(&tmp.path().join("absent.db-wal")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_open_private_refuses_symlink_and_preserves_victim() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, b"unchanged").unwrap();
+        let link = tmp.path().join("private.log");
+        symlink(&victim, &link).unwrap();
+
+        let error = open_private(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &link,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
+
+        let path = tmp.path().join("created.log");
+        let mut file =
+            open_private(fs::OpenOptions::new().write(true).create(true), &path).unwrap();
+        file.write_all(b"secret").unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_open_private_rejects_permissive_existing_file_without_repair_or_truncation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("existing.db");
+        fs::write(&path, b"unchanged").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(open_private(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &path,
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        assert_eq!(mode_of(&path), 0o644);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_open_private_refuses_intermediate_symlink_and_preserves_victim() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        let link = tmp.path().join("redirect");
+        symlink(&victim, &link).unwrap();
+
+        let target = link.join("private.log");
+        assert!(open_private(fs::OpenOptions::new().write(true).create(true), &target,).is_err());
+        assert!(!victim.join("private.log").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_open_private_rejects_writable_nonsticky_ancestor_without_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let private = shared.join("private");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let sentinel = private.join("sentinel");
+        fs::write(&sentinel, b"unchanged").unwrap();
+
+        let target = private.join("private.log");
+        assert!(open_private(fs::OpenOptions::new().write(true).create(true), &target).is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+        assert_eq!(mode_of(&shared), 0o777);
+        assert_eq!(mode_of(&private), 0o700);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_open_private_allows_sticky_shared_ancestor() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let private = shared.join("private");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = private.join("private.log");
+        let mut file =
+            open_private(fs::OpenOptions::new().write(true).create(true), &target).unwrap();
+        file.write_all(b"secret").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"secret");
+        assert_eq!(mode_of(&target), 0o600);
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+            0o1777
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_user_namespace_overflow_owner_requires_exact_owner_and_unmapped_host_root() {
+        let overflow_uid = 65_534;
+        let remapped = "         0       1000          1\n";
+        let initial = "         0          0 4294967295\n";
+
+        assert!(user_namespace_overflow_owner_from(
+            overflow_uid,
+            "65534\n",
+            remapped
+        ));
+        assert!(!user_namespace_overflow_owner_from(
+            12_345, "65534\n", remapped
+        ));
+        assert!(!user_namespace_overflow_owner_from(
+            overflow_uid,
+            "65534\n",
+            initial
+        ));
+        assert!(!user_namespace_overflow_owner_from(
+            overflow_uid,
+            "not-a-uid",
+            remapped
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_user_namespace_system_ancestor_shape_is_narrow() {
+        let overflow_uid = 65_534;
+        let current_uid = effective_user_id();
+        if !user_namespace_overflow_owner(overflow_uid) {
+            assert!(!trusted_ancestor_owner(
+                std::path::Path::new("/"),
+                overflow_uid,
+                current_uid,
+                0o755
+            ));
+        }
+        assert!(!trusted_ancestor_owner(
+            std::path::Path::new("/tmp"),
+            12_345,
+            current_uid,
+            0o1777
+        ));
+        assert!(!trusted_ancestor_owner(
+            std::path::Path::new("/srv/foreign"),
+            overflow_uid,
+            current_uid,
+            0o755
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_validate_private_file_rejects_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("history.db");
+        let link = tmp.path().join("history-copy.db");
+        fs::write(&file, b"x").unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+        assert!(validate_private_file(&file).is_err());
     }
 }

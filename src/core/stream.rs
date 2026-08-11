@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
@@ -521,6 +521,151 @@ pub struct CaptureResult {
     pub exit_code: i32,
 }
 
+/// Result of a bounded, byte-preserving capture.
+///
+/// When either field is `None`, the combined capture limit was crossed and
+/// both channels have already been replayed to their native destinations.
+pub struct BoundedCaptureResult {
+    pub stdout: Option<Vec<u8>>,
+    pub stderr: Option<Vec<u8>>,
+    pub exit_code: i32,
+}
+
+enum CapturedChunk {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+}
+
+fn exec_bounded_capture_to<WOut: Write, WErr: Write>(
+    cmd: &mut Command,
+    max_capture_bytes: usize,
+    stdout_sink: &mut WOut,
+    stderr_sink: &mut WErr,
+) -> Result<BoundedCaptureResult> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.0.wait().ok();
+        }
+    }
+
+    let mut child = ChildGuard(cmd.spawn().context("Failed to execute command")?);
+    let stdout = child
+        .0
+        .stdout
+        .take()
+        .context("No child stdout handle after bounded capture spawn")?;
+    let stderr = child
+        .0
+        .stderr
+        .take()
+        .context("No child stderr handle after bounded capture spawn")?;
+
+    let (tx, rx) = mpsc::channel();
+    let stdout_tx = tx.clone();
+    let stdout_thread = std::thread::spawn(move || -> io::Result<()> {
+        let mut reader = stdout;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let count = reader.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(());
+            }
+            stdout_tx
+                .send(CapturedChunk::Stdout(chunk[..count].to_vec()))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "capture receiver closed")
+                })?;
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || -> io::Result<()> {
+        let mut reader = stderr;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let count = reader.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(());
+            }
+            tx.send(CapturedChunk::Stderr(chunk[..count].to_vec()))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "capture receiver closed")
+                })?;
+        }
+    });
+
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
+    let mut passthrough = false;
+    for chunk in rx {
+        let (bytes, is_stderr) = match chunk {
+            CapturedChunk::Stdout(bytes) => (bytes, false),
+            CapturedChunk::Stderr(bytes) => (bytes, true),
+        };
+        let retained = captured_stdout.len().saturating_add(captured_stderr.len());
+        if !passthrough && retained.saturating_add(bytes.len()) <= max_capture_bytes {
+            if is_stderr {
+                captured_stderr.extend_from_slice(&bytes);
+            } else {
+                captured_stdout.extend_from_slice(&bytes);
+            }
+            continue;
+        }
+
+        if !passthrough {
+            stdout_sink.write_all(&captured_stdout)?;
+            stderr_sink.write_all(&captured_stderr)?;
+            captured_stdout.clear();
+            captured_stderr.clear();
+            passthrough = true;
+        }
+        if is_stderr {
+            stderr_sink.write_all(&bytes)?;
+        } else {
+            stdout_sink.write_all(&bytes)?;
+        }
+    }
+
+    if passthrough {
+        stdout_sink.flush()?;
+        stderr_sink.flush()?;
+    }
+    let status = child.0.wait().context("Failed to wait for command")?;
+    stdout_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("bounded stdout reader panicked"))?
+        .context("bounded stdout capture failed")?;
+    stderr_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("bounded stderr reader panicked"))?
+        .context("bounded stderr capture failed")?;
+
+    Ok(BoundedCaptureResult {
+        stdout: (!passthrough).then_some(captured_stdout),
+        stderr: (!passthrough).then_some(captured_stderr),
+        exit_code: status_to_exit_code(status),
+    })
+}
+
+/// Capture both byte channels up to a combined bound. If the bound is crossed,
+/// replay all bytes to stdout/stderr and continue as a bounded passthrough.
+pub fn exec_bounded_capture(
+    cmd: &mut Command,
+    max_capture_bytes: usize,
+) -> Result<BoundedCaptureResult> {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    exec_bounded_capture_to(
+        cmd,
+        max_capture_bytes,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    )
+}
+
 impl CaptureResult {
     pub fn success(&self) -> bool {
         self.exit_code == 0
@@ -533,17 +678,6 @@ impl CaptureResult {
 
 pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
     cmd.stdin(Stdio::null());
-    let output = cmd.output().context("Failed to execute command")?;
-    Ok(CaptureResult {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: status_to_exit_code(output.status),
-    })
-}
-
-/// Like [`exec_capture`] but inherits stdin so a wrapped engine can read a piped stdin.
-pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
-    cmd.stdin(Stdio::inherit());
     let output = cmd.output().context("Failed to execute command")?;
     Ok(CaptureResult {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -587,6 +721,44 @@ pub(crate) mod tests {
     fn test_exit_code_nonzero() {
         let status = Command::new("false").status().unwrap();
         assert_eq!(status_to_exit_code(status), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_capture_retains_small_byte_channels() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf stdout; printf stderr >&2; exit 7"]);
+        let mut replayed_stdout = Vec::new();
+        let mut replayed_stderr = Vec::new();
+
+        let result =
+            exec_bounded_capture_to(&mut cmd, 64, &mut replayed_stdout, &mut replayed_stderr)
+                .unwrap();
+
+        assert_eq!(result.stdout.as_deref(), Some(b"stdout".as_slice()));
+        assert_eq!(result.stderr.as_deref(), Some(b"stderr".as_slice()));
+        assert_eq!(result.exit_code, 7);
+        assert!(replayed_stdout.is_empty());
+        assert!(replayed_stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_capture_replays_exact_channels_after_limit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf stdout; printf stderr >&2; exit 3"]);
+        let mut replayed_stdout = Vec::new();
+        let mut replayed_stderr = Vec::new();
+
+        let result =
+            exec_bounded_capture_to(&mut cmd, 4, &mut replayed_stdout, &mut replayed_stderr)
+                .unwrap();
+
+        assert!(result.stdout.is_none());
+        assert!(result.stderr.is_none());
+        assert_eq!(result.exit_code, 3);
+        assert_eq!(replayed_stdout, b"stdout");
+        assert_eq!(replayed_stderr, b"stderr");
     }
 
     #[cfg(unix)]

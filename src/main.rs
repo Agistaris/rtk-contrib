@@ -29,7 +29,7 @@ use cmds::system::{
 use anyhow::{Context, Result};
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Target agent for hook installation.
@@ -1470,6 +1470,60 @@ fn shell_split(input: &str) -> Vec<String> {
     discover::lexer::shell_split(input)
 }
 
+fn split_proxy_args(args: &[OsString]) -> (OsString, Vec<OsString>) {
+    debug_assert!(!args.is_empty());
+    if args.len() == 1 {
+        if let Some(full) = args[0].to_str() {
+            let parts = shell_split(full);
+            if parts.len() > 1 {
+                return (
+                    OsString::from(&parts[0]),
+                    parts[1..].iter().map(OsString::from).collect(),
+                );
+            }
+        }
+        return (args[0].clone(), Vec::new());
+    }
+    (args[0].clone(), args[1..].to_vec())
+}
+
+fn select_untracked_proxy_args(args: &[OsString]) -> Option<(OsString, Vec<OsString>)> {
+    if args.first()?.as_os_str() != OsStr::new("proxy") {
+        return None;
+    }
+    let mut proxy_args = &args[1..];
+    let explicit_separator = proxy_args.first().map(OsString::as_os_str) == Some(OsStr::new("--"));
+    if explicit_separator {
+        proxy_args = &proxy_args[1..];
+    }
+    if proxy_args.is_empty() {
+        return None;
+    }
+    if !explicit_separator
+        && matches!(
+            proxy_args[0].as_os_str(),
+            value if value == OsStr::new("--help") || value == OsStr::new("-h")
+        )
+    {
+        return None;
+    }
+    Some(split_proxy_args(proxy_args))
+}
+
+#[cfg(unix)]
+fn exec_untracked_proxy_early() -> Option<Result<i32>> {
+    if std::env::var_os("RTK_TRACK").as_deref() != Some(OsStr::new("0")) {
+        return None;
+    }
+    let process_args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let (command, args) = select_untracked_proxy_args(&process_args)?;
+    let command_display = command.to_string_lossy().into_owned();
+
+    use std::os::unix::process::CommandExt;
+    let error = std::process::Command::new(&command).args(&args).exec();
+    Some(Err(error).with_context(|| format!("Failed to execute command: {command_display}")))
+}
+
 fn build_k8s_namespace_args(namespace: Option<String>, all: bool) -> Vec<String> {
     let mut args = Vec::new();
     if all {
@@ -1543,7 +1597,12 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let code = match run_cli() {
+    #[cfg(unix)]
+    let result = exec_untracked_proxy_early().unwrap_or_else(run_cli);
+    #[cfg(not(unix))]
+    let result = run_cli();
+
+    let code = match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rtk: {:#}", e);
@@ -2523,32 +2582,55 @@ fn run_cli() -> Result<i32> {
                 );
             }
 
-            let timer = core::tracking::TimedExecution::start();
-
             // If a single quoted arg contains spaces, split it respecting quotes (#388).
             // e.g. rtk proxy 'head -50 file.php' → cmd=head, args=["-50", "file.php"]
             // e.g. rtk proxy 'git log --format="%H %s"' → cmd=git, args=["log", "--format=%H %s"]
-            let (cmd_name, cmd_args): (String, Vec<String>) = if args.len() == 1 {
-                let full = args[0].to_string_lossy();
-                let parts = shell_split(&full);
-                if parts.len() > 1 {
-                    (parts[0].clone(), parts[1..].to_vec())
-                } else {
-                    (full.into_owned(), vec![])
-                }
-            } else {
-                (
-                    args[0].to_string_lossy().into_owned(),
-                    args[1..]
-                        .iter()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .collect(),
-                )
-            };
+            let (cmd_name, cmd_args) = split_proxy_args(&args);
+            let cmd_name_display = cmd_name.to_string_lossy();
+            let cmd_args_display = cmd_args
+                .iter()
+                .map(|value| value.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
 
             if cli.verbose > 0 {
-                eprintln!("Proxy mode: {} {}", cmd_name, cmd_args.join(" "));
+                eprintln!("Proxy mode: {} {}", cmd_name_display, cmd_args_display);
             }
+
+            // With tracking disabled, proxy has no reason to capture, decode,
+            // buffer, or retain child output. On Unix, replace RTK with the
+            // requested process so argv, channels, signals, stdin, executable
+            // identity, and resource use are exactly native.
+            if !core::tracking::tracking_enabled() {
+                let mut proxy_command = std::process::Command::new(&cmd_name);
+                proxy_command.args(&cmd_args);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let error = proxy_command.exec();
+                    return Err(error).with_context(|| {
+                        format!("Failed to execute command: {}", cmd_name_display)
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    let status = proxy_command.status().with_context(|| {
+                        format!("Failed to execute command: {}", cmd_name_display)
+                    })?;
+                    return Ok(core::utils::exit_code_from_status(
+                        &status,
+                        &cmd_name_display,
+                    ));
+                }
+            }
+
+            let timer = core::tracking::TimedExecution::start();
+            let mut proxy_command = if let Some(name) = cmd_name.to_str() {
+                core::utils::resolved_command(name)
+            } else {
+                std::process::Command::new(&cmd_name)
+            };
+            proxy_command.args(&cmd_args);
 
             // ISSUE #897: Kill proxy child on SIGINT/SIGTERM to prevent orphan
             // processes. Drop-based ChildGuard doesn't run on signals with
@@ -2593,12 +2675,11 @@ fn run_cli() -> Result<i32> {
             }
 
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
-                    .args(&cmd_args)
+                proxy_command
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
-                    .context(format!("Failed to execute command: {}", cmd_name))?,
+                    .with_context(|| format!("Failed to execute command: {}", cmd_name_display))?,
             ));
 
             // Store child PID for signal handler before anything can fail
@@ -2667,7 +2748,7 @@ fn run_cli() -> Result<i32> {
                 .take()
                 .context("Child process missing")?
                 .wait()
-                .context(format!("Failed waiting for command: {}", cmd_name))?;
+                .with_context(|| format!("Failed waiting for command: {}", cmd_name_display))?;
 
             let stdout_bytes = stdout_handle
                 .join()
@@ -2682,13 +2763,13 @@ fn run_cli() -> Result<i32> {
 
             // Track usage (input = output since no filtering)
             timer.track(
-                &format!("{} {}", cmd_name, cmd_args.join(" ")),
-                &format!("rtk proxy {} {}", cmd_name, cmd_args.join(" ")),
+                &format!("{} {}", cmd_name_display, cmd_args_display),
+                &format!("rtk proxy {} {}", cmd_name_display, cmd_args_display),
                 &full_output,
                 &full_output,
             );
 
-            core::utils::exit_code_from_status(&status, &cmd_name)
+            core::utils::exit_code_from_status(&status, &cmd_name_display)
         }
 
         Commands::Trust { list, yes } => {
@@ -3310,6 +3391,56 @@ mod tests {
             shell_split("head -50 file.php"),
             vec!["head", "-50", "file.php"]
         );
+    }
+
+    #[test]
+    fn test_split_proxy_args_preserves_separate_arguments() {
+        let input = [
+            OsString::from("printf"),
+            OsString::from("--"),
+            OsString::from("space and \\ slash"),
+        ];
+        let (command, args) = split_proxy_args(&input);
+        assert_eq!(command, OsString::from("printf"));
+        assert_eq!(args, input[1..]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_split_proxy_args_preserves_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw = vec![b'a', 0xff, b'z'];
+        let input = [OsString::from("printf"), OsString::from_vec(raw.clone())];
+        let (_, args) = split_proxy_args(&input);
+        assert_eq!(args[0].as_bytes(), raw);
+    }
+
+    #[test]
+    fn test_select_untracked_proxy_args_honors_clap_separator() {
+        let input = [
+            OsString::from("proxy"),
+            OsString::from("--"),
+            OsString::from("printf"),
+            OsString::from("--"),
+        ];
+        let (command, args) = select_untracked_proxy_args(&input).unwrap();
+        assert_eq!(command, OsString::from("printf"));
+        assert_eq!(args, [OsString::from("--")]);
+        assert!(select_untracked_proxy_args(&[OsString::from("git")]).is_none());
+        assert!(select_untracked_proxy_args(&[OsString::from("proxy")]).is_none());
+        assert!(
+            select_untracked_proxy_args(&[OsString::from("proxy"), OsString::from("--help"),])
+                .is_none()
+        );
+        let explicit_help = [
+            OsString::from("proxy"),
+            OsString::from("--"),
+            OsString::from("--help"),
+        ];
+        let (command, args) = select_untracked_proxy_args(&explicit_help).unwrap();
+        assert_eq!(command, OsString::from("--help"));
+        assert!(args.is_empty());
     }
 
     #[test]

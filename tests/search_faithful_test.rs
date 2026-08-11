@@ -184,6 +184,17 @@ fn bulky_rg_yields_token_savings() {
         content.push_str(&format!("MATCH line {i} {filler}\n"));
     }
     let (_dir, path) = write_temp(&content);
+    let tee_root = tempfile::tempdir().expect("tee tempdir");
+    let config_home = tee_root.path().join("config");
+    let config_dir = config_home.join("rtk");
+    std::fs::create_dir_all(&config_dir).expect("create isolated RTK config");
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[tracking]\nenabled = false\nhistory_days = 1\n\n\
+         [tee]\nenabled = true\nmode = \"always\"\nmax_files = 8\n\
+         max_file_size = 1048576\n\n[telemetry]\nenabled = false\n",
+    )
+    .expect("write always-tee config");
 
     let raw = Command::new("rg")
         .args(["-nH", "MATCH", path.to_str().unwrap()])
@@ -192,6 +203,10 @@ fn bulky_rg_yields_token_savings() {
     let raw_tokens = count_tokens(&String::from_utf8_lossy(&raw.stdout));
 
     let out = rtk()
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("RTK_TEE_DIR", tee_root.path().join("recovery"))
+        .env("RTK_TRACK", "0")
+        .env("RTK_TELEMETRY_DISABLED", "1")
         .args(["rg", "MATCH", path.to_str().unwrap()])
         .output()
         .expect("rtk rg");

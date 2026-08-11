@@ -1,13 +1,14 @@
 //! Deduplicates repeated log lines and shows counts instead.
 
-use crate::core::guard::never_worse;
+use crate::core::runner;
+use crate::core::tee;
 use crate::core::tracking;
 use crate::core::truncate::{reduced, CAP_WARNINGS};
 use anyhow::Result;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -30,15 +31,17 @@ pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
         eprintln!("Analyzing log: {}", file.display());
     }
 
-    let content = fs::read_to_string(file)?;
-    let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
+    let raw = fs::read(file)?;
+    let Some((content, _result, shown)) = render_utf8_log(&raw) else {
+        emit_non_utf8_log(&raw)?;
+        timer.track_passthrough(&format!("cat {}", file.display()), "rtk log (byte-safe)");
+        return Ok(());
+    };
     timer.track(
         &format!("cat {}", file.display()),
         "rtk log",
-        &content,
-        shown,
+        content,
+        &shown,
     );
     Ok(())
 }
@@ -47,20 +50,40 @@ pub fn run_file(file: &Path, verbose: u8) -> Result<()> {
 pub fn run_stdin(_verbose: u8) -> Result<()> {
     let timer = tracking::TimedExecution::start();
 
-    let mut content = String::new();
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        content.push_str(&line?);
-        content.push('\n');
-    }
-
-    let result = analyze_logs(&content);
-    let shown = never_worse(&content, &result);
-    println!("{}", shown);
-
-    timer.track("log (stdin)", "rtk log (stdin)", &content, shown);
+    let mut raw = Vec::new();
+    io::stdin().lock().read_to_end(&mut raw)?;
+    let Some((content, _result, shown)) = render_utf8_log(&raw) else {
+        emit_non_utf8_log(&raw)?;
+        timer.track_passthrough("log (stdin)", "rtk log (stdin, byte-safe)");
+        return Ok(());
+    };
+    timer.track("log (stdin)", "rtk log (stdin)", content, &shown);
 
     Ok(())
+}
+
+fn render_utf8_log(raw: &[u8]) -> Option<(&str, String, String)> {
+    let content = std::str::from_utf8(raw).ok()?;
+    let result = analyze_logs(content);
+    let shown = runner::print_with_hint(&result, content, content, "log", 0);
+    Some((content, result, shown))
+}
+
+fn emit_non_utf8_log(raw: &[u8]) -> Result<()> {
+    let lossy = String::from_utf8_lossy(raw);
+    let filtered = analyze_logs(&lossy);
+    if should_compact_non_utf8(raw.len(), filtered.len()) {
+        if let Some(hint) = tee::force_tee_complete_hint_bytes(raw, "log", 0) {
+            println!("{filtered}\n{hint}");
+            return Ok(());
+        }
+    }
+    io::stdout().lock().write_all(raw)?;
+    Ok(())
+}
+
+fn should_compact_non_utf8(raw_bytes: usize, filtered_bytes: usize) -> bool {
+    raw_bytes > filtered_bytes.saturating_add(512)
 }
 
 /// For use by other modules
@@ -238,6 +261,13 @@ fn normalize_log_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_non_utf8_logs_require_byte_safe_route() {
+        assert!(render_utf8_log(b"\xffinvalid").is_none());
+        assert!(!should_compact_non_utf8(32, 16));
+        assert!(should_compact_non_utf8(4096, 128));
+    }
 
     #[test]
     fn test_analyze_logs() {
